@@ -226,9 +226,9 @@ pytest              # deterministic suite; live Gemini tests are deselected
 pytest -m live      # optional: calls the real Gemini API and uses quota
 ```
 
-Ruff is pinned in `requirements-dev.txt`, so local runs and CI use the same
-version. Install tools through the package managers; CI rejects committed
-executables and archives.
+Ruff, mypy, pytest and pytest-asyncio are pinned to exact versions in
+`requirements-dev.txt`, so local runs and CI use the same tools. Install them
+through the package managers; CI rejects committed executables and archives.
 
 Frontend, from `frontend/`:
 
