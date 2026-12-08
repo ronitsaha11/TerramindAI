@@ -58,6 +58,22 @@ class JobDispatchError(AsyncProcessingError):
         super().__init__(detail=detail, status_code=503)
 
 
+class JobStoreUnavailableError(AsyncProcessingError):
+    """Raised when the job store cannot be reached (connection lost or timed out).
+
+    Distinct from JobDispatchError: here job state could not be read or
+    written at all, so nothing was recorded or queued. Only availability
+    failures map to this; a rejected command or corrupt record is a bug and
+    stays a 500.
+    """
+
+    def __init__(
+        self,
+        detail: str = "The job service is temporarily unavailable. Please try again.",
+    ) -> None:
+        super().__init__(detail=detail, status_code=503)
+
+
 class JobCancellationError(AsyncProcessingError):
     """Raised when a job cancellation request is invalid."""
 

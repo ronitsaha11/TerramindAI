@@ -2,7 +2,9 @@ import logging
 import uuid
 from typing import Any, cast
 
+import redis
 from celery import Celery, Task
+from kombu.exceptions import OperationalError
 
 from src.async_processing.enums import JobStatus
 from src.async_processing.exceptions import (
@@ -10,12 +12,25 @@ from src.async_processing.exceptions import (
     JobCancellationError,
     JobDispatchError,
     JobRetryError,
+    JobStoreUnavailableError,
 )
 from src.async_processing.manager import TaskManager
 from src.async_processing.models import JobProgress, JobRecord
 from src.async_processing.registry import TaskRegistry
 
 logger = logging.getLogger(__name__)
+
+# What apply_async raises when the broker cannot be reached: kombu wraps
+# connection failures in OperationalError, and a raw client error can surface
+# unwrapped. Anything else, such as a payload that fails to serialize, is a
+# bug and stays a 500 rather than being reported as an outage.
+_BROKER_UNAVAILABLE = (
+    OperationalError,
+    redis.exceptions.ConnectionError,
+    redis.exceptions.TimeoutError,
+    ConnectionError,
+    TimeoutError,
+)
 
 
 class JobService:
@@ -80,7 +95,7 @@ class JobService:
                 kwargs={"job_id_str": str(job_id), "request_data": request_data},
                 task_id=str(job_id),
             )
-        except Exception as exc:
+        except _BROKER_UNAVAILABLE as exc:
             # The exception text can carry broker URLs, so neither the stored
             # record nor the response repeats it; the log keeps the type only.
             logger.error(
@@ -88,10 +103,31 @@ class JobService:
                 job_id,
                 type(exc).__name__,
             )
-            self._task_manager.mark_dispatch_failed(
-                job_id, "The job queue was unavailable; the job was not started."
-            )
+            try:
+                self._task_manager.mark_dispatch_failed(
+                    job_id, "The job queue was unavailable; the job was not started."
+                )
+            except JobStoreUnavailableError:
+                # Broker and job store are both down (they share Redis by
+                # default). The task was not queued either way; the caller
+                # still gets the dispatch failure, not a 500.
+                logger.error(
+                    "Job %s could not be marked FAILURE: job store unavailable.",
+                    job_id,
+                )
             raise JobDispatchError() from exc
+        except Exception:
+            # Not an outage: a bug such as an unserializable payload. It stays
+            # a 500, but the record must not sit PENDING for a task that was
+            # never queued, so it is failed on a best-effort basis.
+            logger.exception("Could not queue job %s: unexpected error.", job_id)
+            try:
+                self._task_manager.mark_dispatch_failed(
+                    job_id, "The job could not be queued because of an internal error."
+                )
+            except Exception:
+                logger.error("Job %s could not be marked FAILURE.", job_id)
+            raise
 
     def get_job(self, job_id: uuid.UUID) -> JobRecord:
         """Retrieve a job record."""
