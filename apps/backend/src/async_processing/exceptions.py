@@ -58,6 +58,25 @@ class JobDispatchError(AsyncProcessingError):
         super().__init__(detail=detail, status_code=503)
 
 
+class JobDispatchUnconfirmedError(AsyncProcessingError):
+    """Raised when the queue hand-off may or may not have happened.
+
+    The broker was reachable and publication began, but no confirmation came
+    back. The message may be queued, so the job is neither failed nor sent
+    again: it stays PENDING with an "unconfirmed" marker, and the client is
+    told to check the job before submitting new work.
+    """
+
+    def __init__(self, job_id: str) -> None:
+        super().__init__(
+            detail=(
+                f"Job {job_id} was submitted, but the job queue did not confirm "
+                "it. Check the job's status before submitting it again."
+            ),
+            status_code=503,
+        )
+
+
 class JobStoreUnavailableError(AsyncProcessingError):
     """Raised when the job store cannot be reached (connection lost or timed out).
 
