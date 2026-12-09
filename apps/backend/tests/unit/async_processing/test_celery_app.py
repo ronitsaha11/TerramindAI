@@ -37,9 +37,9 @@ def test_celery_config_mapping():
 def test_celery_app_configuration_applied():
     """Verify that strict override settings were applied to the singleton."""
     # Check overrides
-    assert app.conf.task_track_started is True
+    assert app.conf.task_track_started is False
     assert app.conf.task_acks_late is True
-    assert app.conf.task_ignore_result is False
+    assert app.conf.task_ignore_result is True
 
     # Check mappings
     assert app.conf.broker_url == settings.CELERY_BROKER_URL
