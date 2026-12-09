@@ -16,7 +16,7 @@ from src.async_processing.exceptions import JobStateError, TaskExecutionError
 from src.async_processing.manager import get_task_manager
 from src.async_processing.models import JobProgress
 from src.async_processing.registry import default_registry
-from src.async_processing.tasks.retry import retry_or_give_up
+from src.async_processing.tasks.retry import claim_delivery, retry_or_give_up
 from src.geospatial.exceptions import (
     GeospatialExecutionError,
 )
@@ -51,8 +51,12 @@ def run_geospatial_vectorization_task(
     job_id = uuid.UUID(job_id_str)
     manager = get_task_manager()
 
+    # Outside the try below: a refused claim or an unreachable store must not
+    # reach its handlers, which would mark a job this delivery does not own.
+    if not claim_delivery(self, manager, job_id):
+        return
+
     try:
-        manager.acknowledge_receipt(job_id)
         manager.start_job(job_id)
 
         # 10% Preparing raster mask
@@ -91,9 +95,8 @@ def run_geospatial_vectorization_task(
         manager.mark_success(job_id, result_reference=result_reference)
 
     except JobStateError:
-        # The record is not in a state this delivery may move: a duplicate or
-        # stale message was refused its claim, or the job was cancelled while
-        # running. Another actor owns the record, so leave it untouched.
+        # The record moved under this delivery, e.g. the job was cancelled
+        # while running. Another actor owns it now, so leave it untouched.
         raise
 
     except GeospatialExecutionError as e:
