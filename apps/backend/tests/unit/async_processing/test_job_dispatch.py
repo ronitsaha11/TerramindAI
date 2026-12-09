@@ -175,3 +175,25 @@ def test_dispatch_failure_cannot_be_recorded_for_a_running_job(
         manager.mark_dispatch_failed(job_id, "x")
 
     assert manager.get_job(job_id).status == JobStatus.STARTED
+
+
+def test_worker_can_claim_a_retry_job_but_not_a_failed_or_cancelled_one(
+    manager: TaskManager,
+) -> None:
+    retrying = job_in_state(manager, JobStatus.STARTED, JobStatus.RETRY)
+    failed = job_in_state(manager, JobStatus.STARTED, JobStatus.FAILURE)
+    cancelled = job_in_state(manager, JobStatus.CANCELLED)
+
+    # A redelivered task claims a RETRY job just as it claims a PENDING one.
+    assert manager.acknowledge_receipt(retrying).status == JobStatus.RECEIVED
+    assert manager.start_job(retrying).status == JobStatus.STARTED
+
+    for job_id, status in (
+        (failed, JobStatus.FAILURE),
+        (cancelled, JobStatus.CANCELLED),
+    ):
+        with pytest.raises(JobStateError):
+            manager.acknowledge_receipt(job_id)
+        with pytest.raises(JobStateError):
+            manager.start_job(job_id)
+        assert manager.get_job(job_id).status == status
