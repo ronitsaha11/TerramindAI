@@ -26,7 +26,12 @@ _VALID_TRANSITIONS: dict[JobStatus, set[JobStatus]] = {
         JobStatus.RETRY,
         JobStatus.CANCELLED,
     },
-    JobStatus.RETRY: {JobStatus.STARTED, JobStatus.CANCELLED},
+    # RETRY means "queued again, waiting for a worker", so a redelivered task
+    # claims it exactly as it claims a PENDING job. Without RECEIVED here every
+    # retried task died in acknowledge_receipt and left the job RETRY forever.
+    # FAILURE and CANCELLED are still terminal for workers; only JobService's
+    # requeue_for_retry may move them back to RETRY.
+    JobStatus.RETRY: {JobStatus.RECEIVED, JobStatus.STARTED, JobStatus.CANCELLED},
     # SUCCESS, FAILURE, CANCELLED are terminal states and have no outgoing transitions.
     JobStatus.SUCCESS: set(),
     JobStatus.FAILURE: set(),
