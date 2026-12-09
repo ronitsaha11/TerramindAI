@@ -2,10 +2,18 @@
 
 Each test drives a job through JobService and the actual Celery task bodies,
 backed by the real TaskManager state machine and the in-memory job store. Only
-the AI and geospatial services and the broker are replaced. The unit tests in
-test_ai_tasks.py and test_geospatial_tasks.py mock the TaskManager, which
-accepts any transition, so they could not see that a task redelivered to a
-RETRY job always died in acknowledge_receipt and left the job RETRY forever.
+the AI and geospatial services and the broker are replaced. Each delivery runs
+under a worker-style request carrying the message's retry count, and the
+stand-in for Task.retry enforces max_retries the way Celery does.
+
+The unit tests in test_ai_tasks.py and test_geospatial_tasks.py mock the
+TaskManager, which accepts any transition, so they could not see that:
+- a task redelivered to a RETRY job always died in acknowledge_receipt and left
+  the job RETRY forever;
+- once max_retries ran out, Celery re-raised the original error and the job was
+  left RETRY forever;
+- a duplicate delivery of a running job marked it FAILURE under the worker that
+  was really running it.
 """
 
 import uuid
@@ -115,7 +123,7 @@ class FakeQueue:
         self.messages: list[dict[str, Any]] = []
 
     def apply_async(self, kwargs: dict[str, Any], task_id: str) -> None:
-        self.messages.append({"kwargs": kwargs, "task_id": task_id})
+        self.messages.append({"kwargs": kwargs, "task_id": task_id, "retries": 0})
 
 
 class Worker:
@@ -137,10 +145,26 @@ class Worker:
         return self.pipeline.submit(self.service, self.pipeline.request_data())
 
     @contextmanager
-    def _patched(self, outcome: Callable[[], Any]) -> Iterator[None]:
+    def _patched(
+        self, message: dict[str, Any], outcome: Callable[[], Any]
+    ) -> Iterator[None]:
+        task = self.pipeline.task
+
         def run_pipeline(*_args: Any, **_kwargs: Any) -> Any:
             self.executions += 1
             return outcome()
+
+        def celery_retry(exc: BaseException | None = None, **_kwargs: Any) -> Any:
+            # Mirrors Task.retry: past max_retries it re-raises the original
+            # error instead of Retry; otherwise the broker accepts the retry
+            # and redelivers this message with retries + 1.
+            retries = task.request.retries + 1
+            if task.max_retries is not None and retries > task.max_retries:
+                assert exc is not None
+                raise exc
+            message["retries"] = retries
+            self.celery_retries += 1
+            raise Retry("retry scheduled")
 
         domain_service = MagicMock()
         if self.pipeline is AI:
@@ -156,27 +180,32 @@ class Worker:
                 f"{self.pipeline.module}.{self.pipeline.builder}",
                 return_value=domain_service,
             ),
-            # Celery's retry() re-raises the original error outside a worker,
-            # so stand in for the broker accepting a retry.
-            patch.object(
-                self.pipeline.task, "retry", side_effect=Retry("retry scheduled")
-            ) as celery_retry,
+            # The real retry() would publish to the broker.
+            patch.object(task, "retry", side_effect=celery_retry),
         ):
-            try:
-                yield
-            finally:
-                self.celery_retries += celery_retry.call_count
+            yield
 
     def deliver(self, outcome: Callable[[], Any] | None = None) -> None:
         """Run the most recently queued message through the task body.
 
         ``outcome`` returns the pipeline result or raises; by default the
-        pipeline succeeds.
+        pipeline succeeds. The task runs as Celery's worker runs it: under a
+        request that carries the message's task id and retry count.
         """
         outcome = outcome or self.pipeline.result
         message = self.queue.messages[-1]
-        with self._patched(outcome):
-            self.pipeline.task(**message["kwargs"])
+        task = self.pipeline.task
+        with self._patched(message, outcome):
+            task.push_request(
+                id=message["task_id"],
+                retries=message["retries"],
+                kwargs=message["kwargs"],
+                called_directly=False,
+            )
+            try:
+                task.run(**message["kwargs"])
+            finally:
+                task.pop_request()
 
     def deliver_raising(
         self, exc_type: type[BaseException], outcome: Callable[[], Any] | None = None
@@ -291,6 +320,90 @@ def test_auto_retry_can_repeat_before_succeeding(worker: Worker) -> None:
     assert worker.executions == 3
 
 
+# --- Celery auto-retry running out (max_retries) ----------------------------
+
+
+def _use_up_retries(worker: Worker, job_id: uuid.UUID) -> int:
+    """Deliver transient failures until Celery has no retries left."""
+    max_retries = worker.pipeline.task.max_retries
+    assert max_retries is not None
+    transient = worker.fails_with(worker.pipeline.transient_error)
+    for _ in range(max_retries):
+        worker.deliver_raising(Retry, transient)
+    assert _status(worker, job_id) == JobStatus.RETRY
+    assert worker.celery_retries == max_retries
+    return max_retries
+
+
+def test_auto_retry_that_runs_out_of_retries_ends_in_failure(worker: Worker) -> None:
+    job_id = worker.submit()
+    max_retries = _use_up_retries(worker, job_id)
+
+    # The last delivery Celery will make fails transiently again.
+    worker.deliver_raising(
+        TaskExecutionError, worker.fails_with(worker.pipeline.transient_error)
+    )
+
+    job = worker.manager.get_job(job_id)
+    assert job.status == JobStatus.FAILURE
+    assert job.error_message == (
+        f"Gave up after {max_retries} retries: {worker.pipeline.transient_error()}"
+    )
+    assert worker.executions == max_retries + 1
+    assert worker.celery_retries == max_retries  # no retry past the limit
+
+
+def test_last_allowed_delivery_can_still_succeed(worker: Worker) -> None:
+    job_id = worker.submit()
+    max_retries = _use_up_retries(worker, job_id)
+
+    worker.deliver()
+
+    assert _status(worker, job_id) == JobStatus.SUCCESS
+    assert worker.executions == max_retries + 1
+
+
+def test_geospatial_wrapped_transient_error_that_runs_out_ends_in_failure() -> None:
+    # The geospatial task also retries a GeospatialExecutionError whose cause
+    # is transient; that branch must give up the same way.
+    def wrapped_transient() -> Exception:
+        error = GeospatialExecutionError("Raster read failed")
+        error.__cause__ = TimeoutError("storage timed out")
+        return error
+
+    worker = Worker(GEOSPATIAL, TaskManager(InMemoryJobStore()))
+    job_id = worker.submit()
+    max_retries = run_geospatial_vectorization_task.max_retries
+    assert max_retries is not None
+    fail = worker.fails_with(wrapped_transient)
+    for _ in range(max_retries):
+        worker.deliver_raising(Retry, fail)
+
+    worker.deliver_raising(TaskExecutionError, fail)
+
+    job = worker.manager.get_job(job_id)
+    assert job.status == JobStatus.FAILURE
+    assert job.error_message == (
+        f"Gave up after {max_retries} retries: Raster read failed"
+    )
+    assert worker.celery_retries == max_retries
+
+
+def test_job_that_ran_out_of_retries_is_not_revived_by_a_stale_delivery(
+    worker: Worker,
+) -> None:
+    job_id = worker.submit()
+    max_retries = _use_up_retries(worker, job_id)
+    worker.deliver_raising(
+        TaskExecutionError, worker.fails_with(worker.pipeline.transient_error)
+    )
+
+    worker.deliver_raising(JobStateError)
+
+    assert _status(worker, job_id) == JobStatus.FAILURE
+    assert worker.executions == max_retries + 1
+
+
 # --- guarantees that must still hold ---------------------------------------
 
 
@@ -333,24 +446,49 @@ def test_duplicate_delivery_of_a_claimed_retry_job_does_not_run_twice(
     assert worker.executions == executions
 
 
-@pytest.mark.parametrize(
-    "claim",
-    ["received", "started", "processing"],
+_REAL_PROGRESS = JobProgress(
+    percentage=10.0, current_step=1, total_steps=6, message="real worker"
 )
-def test_duplicate_delivery_of_an_active_job_does_not_run_twice(
-    worker: Worker, claim: str
-) -> None:
-    job_id = worker.submit()
+
+
+def _claim_as_another_worker(worker: Worker, job_id: uuid.UUID, claim: str) -> None:
     worker.manager.acknowledge_receipt(job_id)
     if claim in ("started", "processing"):
         worker.manager.start_job(job_id)
     if claim == "processing":
-        worker.manager.update_progress(
-            job_id,
-            JobProgress(percentage=10.0, current_step=1, total_steps=6, message="x"),
-        )
+        worker.manager.update_progress(job_id, _REAL_PROGRESS)
 
-    with pytest.raises((JobStateError, TaskExecutionError)):
-        worker.deliver()
+
+@pytest.mark.parametrize("claim", ["received", "started", "processing"])
+def test_duplicate_delivery_of_an_active_job_does_not_run_twice(
+    worker: Worker, claim: str
+) -> None:
+    job_id = worker.submit()
+    _claim_as_another_worker(worker, job_id, claim)
+    before = worker.manager.get_job(job_id)
+
+    worker.deliver_raising(JobStateError)
 
     assert worker.executions == 0
+    # The refused claim leaves the record exactly as the real worker left it.
+    assert worker.manager.get_job(job_id) == before
+
+
+@pytest.mark.parametrize("claim", ["received", "started", "processing"])
+def test_duplicate_delivery_does_not_stop_the_real_worker_finishing(
+    worker: Worker, claim: str
+) -> None:
+    job_id = worker.submit()
+    _claim_as_another_worker(worker, job_id, claim)
+
+    worker.deliver_raising(JobStateError)
+
+    # The worker that really holds the job carries on to SUCCESS.
+    if claim == "received":
+        worker.manager.start_job(job_id)
+    worker.manager.update_progress(job_id, _REAL_PROGRESS)
+    worker.manager.mark_success(job_id, result_reference="local://results/real")
+
+    job = worker.manager.get_job(job_id)
+    assert job.status == JobStatus.SUCCESS
+    assert job.error_message is None
