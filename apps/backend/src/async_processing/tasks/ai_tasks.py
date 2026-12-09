@@ -15,10 +15,11 @@ from src.api.dependencies import (
     get_segmentation_postprocessor,
 )
 from src.async_processing.celery_app import app
-from src.async_processing.exceptions import TaskExecutionError
+from src.async_processing.exceptions import JobStateError, TaskExecutionError
 from src.async_processing.manager import get_task_manager
 from src.async_processing.models import JobProgress
 from src.async_processing.registry import default_registry
+from src.async_processing.tasks.retry import retry_or_give_up
 
 TRANSIENT_EXCEPTIONS = (ModelLoadError, ConnectionError, TimeoutError)
 
@@ -82,9 +83,13 @@ def run_ai_inference_task(
         # 100% Completed
         manager.mark_success(job_id, result_reference=result_reference)
 
+    except JobStateError:
+        # The record is not in a state this delivery may move: a duplicate or
+        # stale message was refused its claim, or the job was cancelled while
+        # running. Another actor owns the record, so leave it untouched.
+        raise
     except TRANSIENT_EXCEPTIONS as e:
-        manager.mark_retry(job_id)
-        raise self.retry(exc=e) from e
+        retry_or_give_up(self, manager, job_id, e)
     except AIException as e:
         # Domain errors (validation, preprocessing, etc.) are non-transient
         manager.mark_failure(job_id, error_message=str(e))

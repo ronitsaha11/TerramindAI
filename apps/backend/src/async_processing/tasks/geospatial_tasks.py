@@ -12,10 +12,11 @@ from src.api.dependencies import (
     get_spatial_analytics_engine,
 )
 from src.async_processing.celery_app import app
-from src.async_processing.exceptions import TaskExecutionError
+from src.async_processing.exceptions import JobStateError, TaskExecutionError
 from src.async_processing.manager import get_task_manager
 from src.async_processing.models import JobProgress
 from src.async_processing.registry import default_registry
+from src.async_processing.tasks.retry import retry_or_give_up
 from src.geospatial.exceptions import (
     GeospatialExecutionError,
 )
@@ -89,12 +90,17 @@ def run_geospatial_vectorization_task(
         # 100% Completed
         manager.mark_success(job_id, result_reference=result_reference)
 
+    except JobStateError:
+        # The record is not in a state this delivery may move: a duplicate or
+        # stale message was refused its claim, or the job was cancelled while
+        # running. Another actor owns the record, so leave it untouched.
+        raise
+
     except GeospatialExecutionError as e:
         # Check the underlying cause to distinguish transient vs domain errors
         cause = e.__cause__
         if cause is not None and isinstance(cause, TRANSIENT_EXCEPTIONS):
-            manager.mark_retry(job_id)
-            raise self.retry(exc=e) from e
+            retry_or_give_up(self, manager, job_id, e)
 
         # If it's a domain error or something else non-transient
         manager.mark_failure(job_id, error_message=str(e))
@@ -102,8 +108,7 @@ def run_geospatial_vectorization_task(
 
     except TRANSIENT_EXCEPTIONS as e:
         # Caught transient error directly
-        manager.mark_retry(job_id)
-        raise self.retry(exc=e) from e
+        retry_or_give_up(self, manager, job_id, e)
 
     except Retry:
         raise

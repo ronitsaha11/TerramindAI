@@ -26,7 +26,12 @@ _VALID_TRANSITIONS: dict[JobStatus, set[JobStatus]] = {
         JobStatus.RETRY,
         JobStatus.CANCELLED,
     },
-    JobStatus.RETRY: {JobStatus.STARTED, JobStatus.CANCELLED},
+    # RETRY means "queued again, waiting for a worker", so a redelivered task
+    # claims it exactly as it claims a PENDING job. Without RECEIVED here every
+    # retried task died in acknowledge_receipt and left the job RETRY forever.
+    # FAILURE and CANCELLED are still terminal for workers; only JobService's
+    # requeue_for_retry may move them back to RETRY.
+    JobStatus.RETRY: {JobStatus.RECEIVED, JobStatus.STARTED, JobStatus.CANCELLED},
     # SUCCESS, FAILURE, CANCELLED are terminal states and have no outgoing transitions.
     JobStatus.SUCCESS: set(),
     JobStatus.FAILURE: set(),
@@ -230,6 +235,37 @@ class TaskManager:
                 "status": JobStatus.FAILURE,
                 "error_message": error_message,
                 "updated_at": datetime.datetime.now(datetime.UTC),
+            }
+        )
+        self._store.update_job(updated_job)
+        return updated_job
+
+    def mark_dispatch_unconfirmed(self, job_id: uuid.UUID) -> JobRecord:
+        """Record that a PENDING or RETRY job's queue hand-off is unconfirmed.
+
+        The status is left alone on purpose. If the message did reach the
+        queue, the worker moves the job on as normal; if it did not, the job
+        stays visibly flagged until someone cancels it. Failing it here could
+        report a task as dead while it is about to run.
+
+        A job the worker has already picked up is returned unchanged: that is
+        proof the hand-off succeeded.
+        """
+        job = self._store.get_job(job_id)
+        if job.status not in (JobStatus.PENDING, JobStatus.RETRY):
+            return job
+
+        now = datetime.datetime.now(datetime.UTC)
+        updated_job = job.model_copy(
+            update={
+                "metadata": {
+                    **job.metadata,
+                    "dispatch": {
+                        "state": "unconfirmed",
+                        "recorded_at": now.isoformat(),
+                    },
+                },
+                "updated_at": now,
             }
         )
         self._store.update_job(updated_job)
