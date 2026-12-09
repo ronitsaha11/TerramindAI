@@ -61,7 +61,7 @@ def test_run_geospatial_task_success(
     run_geospatial_vectorization_task(job_id_str, dummy_request_data)
 
     job_id = uuid.UUID(job_id_str)
-    mock_task_manager.acknowledge_receipt.assert_called_once_with(job_id)
+    mock_task_manager.claim_job.assert_called_once_with(job_id)
     mock_task_manager.start_job.assert_called_once_with(job_id)
 
     assert mock_task_manager.update_progress.call_count == 2

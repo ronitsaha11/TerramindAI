@@ -32,7 +32,7 @@ from celery.exceptions import Retry
 from src.ai.exceptions import InferenceValidationError, ModelLoadError
 from src.ai.models import InferenceResult, PredictionMetadata
 from src.async_processing.enums import JobStatus
-from src.async_processing.exceptions import JobStateError, TaskExecutionError
+from src.async_processing.exceptions import JobRetryError, TaskExecutionError
 from src.async_processing.interfaces import InMemoryJobStore
 from src.async_processing.manager import TaskManager
 from src.async_processing.models import JobProgress
@@ -207,6 +207,16 @@ class Worker:
             finally:
                 task.pop_request()
 
+    def deliver_refused(self) -> None:
+        """Deliver a message whose claim is refused.
+
+        The task returns normally, so Celery acknowledges the message; the
+        pipeline does not run and nothing is raised for the duplicate.
+        """
+        executions = self.executions
+        self.deliver()
+        assert self.executions == executions
+
     def deliver_raising(
         self, exc_type: type[BaseException], outcome: Callable[[], Any] | None = None
     ) -> None:
@@ -250,15 +260,22 @@ def test_manual_retry_of_a_failed_job_runs_to_success(worker: Worker) -> None:
     assert worker.executions == 2
 
 
-def test_manual_retry_of_a_cancelled_job_runs_to_success(worker: Worker) -> None:
+def test_manual_retry_of_a_cancelled_job_is_refused(worker: Worker) -> None:
+    # This used to "run to success" here only because the fake queue ignores
+    # revocation. A real worker discards the re-dispatched, revoked task id,
+    # so the job sat in RETRY forever. Cancelled is now final.
     job_id = worker.submit()
     worker.service.cancel_job(job_id)
+    messages = len(worker.queue.messages)
 
-    worker.service.retry_job(job_id)
-    worker.deliver()
+    with pytest.raises(JobRetryError, match="cancelled"):
+        worker.service.retry_job(job_id)
 
-    assert _status(worker, job_id) == JobStatus.SUCCESS
-    assert worker.executions == 1
+    assert len(worker.queue.messages) == messages  # nothing dispatched
+    assert _status(worker, job_id) == JobStatus.CANCELLED
+    worker.deliver_refused()  # the stale original message
+    assert _status(worker, job_id) == JobStatus.CANCELLED
+    assert worker.executions == 0
 
 
 def test_manual_retry_that_fails_again_ends_in_failure(worker: Worker) -> None:
@@ -398,7 +415,7 @@ def test_job_that_ran_out_of_retries_is_not_revived_by_a_stale_delivery(
         TaskExecutionError, worker.fails_with(worker.pipeline.transient_error)
     )
 
-    worker.deliver_raising(JobStateError)
+    worker.deliver_refused()
 
     assert _status(worker, job_id) == JobStatus.FAILURE
     assert worker.executions == max_retries + 1
@@ -415,7 +432,7 @@ def test_worker_refuses_a_failed_job(worker: Worker) -> None:
     executions = worker.executions
 
     # A stale or duplicate message for the failed job arrives.
-    worker.deliver_raising(JobStateError)
+    worker.deliver_refused()
 
     assert _status(worker, job_id) == JobStatus.FAILURE
     assert worker.executions == executions
@@ -425,7 +442,7 @@ def test_worker_refuses_a_cancelled_job(worker: Worker) -> None:
     job_id = worker.submit()
     worker.service.cancel_job(job_id)
 
-    worker.deliver_raising(JobStateError)
+    worker.deliver_refused()
 
     assert _status(worker, job_id) == JobStatus.CANCELLED
     assert worker.executions == 0
@@ -440,7 +457,7 @@ def test_duplicate_delivery_of_a_claimed_retry_job_does_not_run_twice(
     # Another worker has already picked up the redelivered message.
     worker.manager.acknowledge_receipt(job_id)
 
-    worker.deliver_raising(JobStateError)
+    worker.deliver_refused()
 
     assert _status(worker, job_id) == JobStatus.RECEIVED
     assert worker.executions == executions
@@ -467,7 +484,7 @@ def test_duplicate_delivery_of_an_active_job_does_not_run_twice(
     _claim_as_another_worker(worker, job_id, claim)
     before = worker.manager.get_job(job_id)
 
-    worker.deliver_raising(JobStateError)
+    worker.deliver_refused()
 
     assert worker.executions == 0
     # The refused claim leaves the record exactly as the real worker left it.
@@ -481,7 +498,7 @@ def test_duplicate_delivery_does_not_stop_the_real_worker_finishing(
     job_id = worker.submit()
     _claim_as_another_worker(worker, job_id, claim)
 
-    worker.deliver_raising(JobStateError)
+    worker.deliver_refused()
 
     # The worker that really holds the job carries on to SUCCESS.
     if claim == "received":

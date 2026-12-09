@@ -345,19 +345,28 @@ class JobService:
         return self._task_manager.cancel_job(job_id)
 
     def retry_job(self, job_id: uuid.UUID) -> JobRecord:
-        """Manually retry a failed or cancelled job."""
+        """Manually retry a failed job."""
         job = self.get_job(job_id)
 
         if job.status == JobStatus.SUCCESS:
             raise JobRetryError("Cannot retry a successfully completed job.")
 
-        # Only a finished, unsuccessful job may be re-run. Re-dispatching a job
-        # that is still pending or running would execute it twice under the
-        # same task id.
-        if job.status not in (JobStatus.FAILURE, JobStatus.CANCELLED):
+        # Cancelling revokes the job's task id, and a retry re-dispatches that
+        # same id: every worker that saw the revoke silently discards it for
+        # hours, which used to leave the job in RETRY with nothing running.
+        # So a cancelled job is final. Running it again would need a new task
+        # id and its own design.
+        if job.status == JobStatus.CANCELLED:
             raise JobRetryError(
-                f"Only failed or cancelled jobs can be retried; job {job_id} "
-                f"is {job.status.value}."
+                f"Job {job_id} was cancelled and cannot be retried. "
+                "Submit a new job instead."
+            )
+
+        # Only a failed job may be re-run. Re-dispatching a job that is still
+        # pending or running would execute it twice under the same task id.
+        if job.status != JobStatus.FAILURE:
+            raise JobRetryError(
+                f"Only failed jobs can be retried; job {job_id} is {job.status.value}."
             )
 
         if "request_data" not in job.metadata:
