@@ -33,7 +33,7 @@ _VALID_TRANSITIONS: dict[JobStatus, set[JobStatus]] = {
     # claims it exactly as it claims a PENDING job. Without RECEIVED here every
     # retried task died in acknowledge_receipt and left the job RETRY forever.
     # FAILURE and CANCELLED are still terminal for workers; only JobService's
-    # requeue_for_retry may move them back to RETRY.
+    # requeue_for_retry may move FAILURE back to RETRY.
     JobStatus.RETRY: {JobStatus.RECEIVED, JobStatus.STARTED, JobStatus.CANCELLED},
     # SUCCESS, FAILURE, CANCELLED are terminal states and have no outgoing transitions.
     JobStatus.SUCCESS: set(),
@@ -291,12 +291,16 @@ class TaskManager:
     # are only for JobService, which owns submission and manual retry.
 
     def requeue_for_retry(self, job_id: uuid.UUID) -> JobRecord:
-        """Move a FAILURE or CANCELLED job to RETRY for a manual re-run."""
+        """Move a FAILURE job to RETRY for a manual re-run.
+
+        CANCELLED is final: its task id was revoked, so a re-dispatch under
+        the same id would be discarded by the workers.
+        """
 
         def change(job: JobRecord) -> JobRecord:
-            if job.status not in (JobStatus.FAILURE, JobStatus.CANCELLED):
+            if job.status != JobStatus.FAILURE:
                 raise JobStateError(
-                    f"Only FAILURE or CANCELLED jobs can be requeued; job {job_id} "
+                    f"Only FAILURE jobs can be requeued; job {job_id} "
                     f"is {job.status.value}."
                 )
             return job.model_copy(
