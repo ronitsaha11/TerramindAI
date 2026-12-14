@@ -1,10 +1,16 @@
 """Neither the API nor the worker depends on Celery's result backend.
 
 The job lifecycle is kept in the Redis job store, so with task_ignore_result
-Celery must never call the result backend. Here every result-backend method a
-task could reach raises, the way an unreachable Redis does, and records the
-call. Submissions and real worker runs must still succeed and the job record
-must stay accurate, with the result backend never touched.
+Celery must not call the result backend for a task's own lifecycle. Here every
+result-backend I/O entry point raises, the way an unreachable Redis does, and
+records the call. Submissions and real worker runs must still succeed and the
+job record must stay accurate.
+
+One write remains that no setting removes: Celery 5.6.3's revoke control
+handler (celery.worker.control._revoke) always tries to store REVOKED. It adds
+the id to the worker's revoked set first and wraps that write in try/except,
+logging a warning, so an outage cannot stop a cancel; it can only delay the
+termination while the backend client retries.
 """
 
 import threading
@@ -72,14 +78,16 @@ def worker_app() -> Iterator[Celery]:
 
 
 @pytest.fixture
-def backend_down(worker_app: Celery) -> Iterator[list[str]]:
+def backend_down(worker_app: Celery) -> Iterator[list[tuple[str, str]]]:
     """Make every result-backend call fail like an outage, and record it."""
-    calls: list[str] = []
+    calls: list[tuple[str, str]] = []
     backend_cls = type(worker_app.backend)  # per-thread instances share it
 
     def down(name: str) -> Any:
-        def method(*_args: Any, **_kwargs: Any) -> Any:
-            calls.append(name)
+        def method(self: Any, *args: Any, **_kwargs: Any) -> Any:
+            # (method, its arguments): tests filter to their own job id, since
+            # a revoke broadcast from an earlier test can arrive late.
+            calls.append((name, " ".join(str(a) for a in args)))
             raise redis.exceptions.ConnectionError("Error 111 connecting")
 
         return method
@@ -127,6 +135,12 @@ def _service(app: Celery) -> tuple[JobService, TaskManager]:
     return JobService(manager, registry, app), manager
 
 
+def _calls_for(
+    calls: list[tuple[str, str]], job_id: uuid.UUID
+) -> list[tuple[str, str]]:
+    return [call for call in calls if str(job_id) in call[1]]
+
+
 def _wait(manager: TaskManager, job_id: uuid.UUID, *statuses: JobStatus) -> JobStatus:
     deadline = time.monotonic() + 15
     while (status := manager.get_job(job_id).status) not in statuses:
@@ -146,7 +160,10 @@ def test_tasks_ignore_results_and_do_not_track_started() -> None:
     [("ok", JobStatus.SUCCESS), ("domain", JobStatus.FAILURE)],
 )
 def test_job_runs_to_its_real_outcome_with_the_result_backend_down(
-    worker_app: Celery, backend_down: list[str], outcome: str, final: JobStatus
+    worker_app: Celery,
+    backend_down: list[tuple[str, str]],
+    outcome: str,
+    final: JobStatus,
 ) -> None:
     service, manager = _service(worker_app)
     ai = ScriptedAI(outcome)
@@ -160,12 +177,16 @@ def test_job_runs_to_its_real_outcome_with_the_result_backend_down(
 
     assert status is final
     assert ai.calls == 1
-    assert backend_down == []  # neither the API nor the worker touched it
+    # Neither the API (no on_task_call) nor the worker (no STARTED, SUCCESS
+    # or FAILURE) touched the result backend for this job.
+    assert _calls_for(backend_down, job_id) == []
 
 
 def test_cancel_with_the_result_backend_down(
-    worker_app: Celery, backend_down: list[str]
+    worker_app: Celery, backend_down: list[tuple[str, str]]
 ) -> None:
+    from celery.worker import state as worker_state
+
     service, manager = _service(worker_app)
     ai = ScriptedAI("block")
 
@@ -176,8 +197,15 @@ def test_cancel_with_the_result_backend_down(
         job_id = service.submit_ai_inference(dict(REQUEST))
         assert ai.running.wait(10)
         service.cancel_job(job_id)
+        deadline = time.monotonic() + 10
+        while str(job_id) not in worker_state.revoked:
+            assert time.monotonic() < deadline, "worker never saw the revoke"
+            time.sleep(0.05)
         ai.release.set()
         time.sleep(1.0)
 
     assert manager.get_job(job_id).status is JobStatus.CANCELLED
-    assert backend_down == []
+    # The only attempt is the revoke handler's best-effort REVOKED write; it
+    # failed, and the revoke still took effect.
+    assert {call[0] for call in _calls_for(backend_down, job_id)} <= {"store_result"}
+    assert all("REVOKED" in call[1] for call in _calls_for(backend_down, job_id))
