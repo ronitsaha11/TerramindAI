@@ -38,6 +38,7 @@ from src.async_processing.models import JobProgress
 from src.async_processing.redis_store import RedisJobStore
 from src.async_processing.service import JobService
 from src.async_processing.tasks import ai_tasks
+from tests.unit.async_processing.redis_cas import compare_and_set, range_by_score
 
 REDIS_URL_ENV = "TERRAMIND_TEST_REDIS_URL"
 
@@ -47,6 +48,7 @@ class AtomicFakeRedis:
 
     def __init__(self) -> None:
         self.data: dict[str, str] = {}
+        self.zsets: dict[str, dict[str, float]] = {}
         self.lock = threading.Lock()
         self.down = False
 
@@ -72,15 +74,21 @@ class AtomicFakeRedis:
         with self.lock:
             return [k for k in self.data if k.startswith(pattern.rstrip("*"))]
 
-    def eval(self, script: str, numkeys: int, key: str, expected: str, new: str) -> int:
+    def eval(self, script: str, numkeys: int, *args: Any) -> int:
         self._check()
         with self.lock:
-            if key not in self.data:
-                return -1
-            if self.data[key] != expected:
-                return 0
-            self.data[key] = new
-            return 1
+            return compare_and_set(self.data, self.zsets, numkeys, args)
+
+    def zrangebyscore(
+        self, key: str, low: str, high: float, start: int, num: int
+    ) -> list[str]:
+        self._check()
+        with self.lock:
+            return range_by_score(self.zsets, key, high, num)
+
+    def zrem(self, key: str, member: str) -> None:
+        with self.lock:
+            self.zsets.get(key, {}).pop(member, None)
 
 
 @pytest.fixture

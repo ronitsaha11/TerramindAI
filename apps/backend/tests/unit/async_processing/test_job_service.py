@@ -70,7 +70,11 @@ def test_submit_ai_inference(
     mock_task_registry.lookup.assert_called_once_with("run_ai_inference_task")
     mock_task_manager.create_job.assert_called_once()
     mock_task.apply_async.assert_called_once_with(
-        kwargs={"job_id_str": str(job_id), "request_data": {"data": 123}},
+        kwargs={
+            "job_id_str": str(job_id),
+            "request_data": {"data": 123},
+            "attempt": 0,
+        },
         task_id=str(job_id),
     )
 
@@ -203,6 +207,13 @@ def test_retry_job_success(
         metadata={"request_data": {"param": 1}},
     )
     mock_task_manager.get_job.return_value = mock_job
+    # requeue_for_retry moves it to the next attempt.
+    mock_task_manager.requeue_for_retry.return_value = mock_job.model_copy(
+        update={
+            "status": JobStatus.RETRY,
+            "metadata": {**mock_job.metadata, "attempt": 3},
+        }
+    )
     mock_task = MagicMock()
     mock_task_registry.lookup.return_value = mock_task
 
@@ -210,7 +221,11 @@ def test_retry_job_success(
 
     mock_task_registry.lookup.assert_called_once_with("test_task")
     mock_task.apply_async.assert_called_once_with(
-        kwargs={"job_id_str": str(job_id), "request_data": {"param": 1}},
+        kwargs={
+            "job_id_str": str(job_id),
+            "request_data": {"param": 1},
+            "attempt": 3,
+        },
         task_id=str(job_id),
     )
     mock_task_manager.requeue_for_retry.assert_called_once_with(job_id)

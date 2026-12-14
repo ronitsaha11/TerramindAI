@@ -1,6 +1,6 @@
 import uuid
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from celery.exceptions import Retry
@@ -9,6 +9,7 @@ from src.ai.exceptions import InferenceValidationError, ModelLoadError
 from src.ai.models import InferenceResult, PredictionMetadata
 from src.async_processing.exceptions import TaskExecutionError
 from src.async_processing.tasks.ai_tasks import run_ai_inference_task
+from tests.unit.async_processing.job_records import record_with_owed_retry
 
 
 @pytest.fixture
@@ -59,7 +60,8 @@ def test_run_ai_inference_task_success(
 
     # Verify lifecycle updates
     job_id = uuid.UUID(job_id_str)
-    mock_task_manager.claim_job.assert_called_once_with(job_id)
+    # No attempt in the message: one published before attempts existed.
+    mock_task_manager.claim_job.assert_called_once_with(job_id, None)
     mock_task_manager.start_job.assert_called_once_with(job_id)
 
     # Verify progress was emitted
@@ -85,6 +87,7 @@ def test_run_ai_inference_task_transient_retry(
     mock_build_service.return_value = mock_ai_service
     mock_get_manager.return_value = mock_task_manager
     job_id_str = str(uuid.uuid4())
+    mock_task_manager.mark_retry.side_effect = record_with_owed_retry
 
     # Mock retry on the task object itself
     with patch.object(
@@ -94,8 +97,10 @@ def test_run_ai_inference_task_transient_retry(
             run_ai_inference_task(job_id_str, dummy_request_data)
 
     job_id = uuid.UUID(job_id_str)
-    mock_task_manager.mark_retry.assert_called_once_with(job_id)
+    mock_task_manager.mark_retry.assert_called_once_with(job_id, retries=1, due_at=ANY)
+    # The retry is published as the attempt mark_retry recorded.
     mock_retry.assert_called_once()
+    assert mock_retry.call_args.kwargs["kwargs"]["attempt"] == 1
 
 
 @patch("src.async_processing.tasks.ai_tasks.get_task_manager")
