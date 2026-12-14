@@ -77,6 +77,16 @@ class FakeRedis:
         self._check()
         return [k for k in self.data if k.startswith(pattern.rstrip("*"))]
 
+    def eval(self, script: str, numkeys: int, key: str, expected: str, new: str) -> int:
+        """The job store's compare-and-set script, with Redis's semantics."""
+        self._check()
+        if key not in self.data:
+            return -1
+        if self.data[key] != expected:
+            return 0
+        self.data[key] = new
+        return 1
+
 
 class Harness:
     """A real Celery app on an in-memory broker, wired into a real JobService."""

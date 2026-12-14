@@ -341,27 +341,29 @@ class TaskManager:
         report a task as dead while it is about to run.
 
         A job the worker has already picked up is returned unchanged: that is
-        proof the hand-off succeeded.
+        proof the hand-off succeeded. The check and the write are one
+        compare-and-set: a blind write here could land after a worker's claim
+        and put the job back to PENDING, where a duplicate could claim it.
         """
-        job = self._store.get_job(job_id)
-        if job.status not in (JobStatus.PENDING, JobStatus.RETRY):
-            return job
 
-        now = datetime.datetime.now(datetime.UTC)
-        updated_job = job.model_copy(
-            update={
-                "metadata": {
-                    **job.metadata,
-                    "dispatch": {
-                        "state": "unconfirmed",
-                        "recorded_at": now.isoformat(),
+        def change(job: JobRecord) -> JobRecord:
+            if job.status not in (JobStatus.PENDING, JobStatus.RETRY):
+                return job  # unchanged: nothing is written
+            now = _now()
+            return job.model_copy(
+                update={
+                    "metadata": {
+                        **job.metadata,
+                        "dispatch": {
+                            "state": "unconfirmed",
+                            "recorded_at": now.isoformat(),
+                        },
                     },
-                },
-                "updated_at": now,
-            }
-        )
-        self._store.update_job(updated_job)
-        return updated_job
+                    "updated_at": now,
+                }
+            )
+
+        return self._update(job_id, change)
 
 
 # Global default instances for loose coupling across the async execution context

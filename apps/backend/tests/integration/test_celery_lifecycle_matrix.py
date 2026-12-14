@@ -8,8 +8,9 @@ are all real. Only the AI service behind the task and the job store's Redis
 client are replaced.
 
 Tests named ``test_gap_*`` pin down behaviour that is NOT safe yet. They
-assert what actually happens today so the gap is proven rather than claimed;
-see the integration report for the recommended fix of each.
+assert what actually happens today so the gap is proven rather than claimed.
+Gaps closed by the atomic-claim, cancelled-retry and result-backend PRs now
+assert the fixed behaviour instead.
 """
 
 import threading
@@ -31,7 +32,7 @@ from src.ai.exceptions import InferenceValidationError, ModelLoadError
 from src.ai.models import InferenceResult, PredictionMetadata
 from src.async_processing.celery_app import app as celery_app
 from src.async_processing.enums import JobStatus
-from src.async_processing.exceptions import JobStateError
+from src.async_processing.exceptions import JobRetryError
 from src.async_processing.manager import TaskManager
 from src.async_processing.redis_store import RedisJobStore
 from src.async_processing.service import JobService
@@ -67,6 +68,16 @@ class FakeRedis:
     def keys(self, pattern: str) -> list[str]:
         with self.lock:
             return [k for k in self.data if k.startswith(pattern.rstrip("*"))]
+
+    def eval(self, script: str, numkeys: int, key: str, expected: str, new: str) -> int:
+        """The job store's compare-and-set script, atomic like Redis."""
+        with self.lock:
+            if key not in self.data:
+                return -1
+            if self.data[key] != expected:
+                return 0
+            self.data[key] = new
+            return 1
 
 
 @dataclass
@@ -303,36 +314,35 @@ def test_duplicate_delivery_while_running_neither_runs_nor_clobbers(
 # --- dispatch outcomes through the real app (PR #18) --------------------------
 
 
-def test_result_backend_down_before_publish_is_failure_and_nothing_runs(
+def test_result_backend_down_affects_neither_submission_nor_the_worker(
     life: Lifecycle,
 ) -> None:
+    """With PR D, Celery never calls the result backend: an outage there
+    neither fails the submission nor stops the worker."""
+    backend_cls = type(celery_app.backend)
+
     def down(*_: Any, **__: Any) -> None:
         raise RuntimeError(
             "Retry limit exceeded"
         ) from redis.exceptions.ConnectionError("Error 111")
 
-    with patch.object(celery_app.backend, "on_task_call", down):
-        with pytest.raises(Exception) as raised:
-            life.submit()
-    assert getattr(raised.value, "status_code", None) == 503
+    with (
+        patch.object(backend_cls, "on_task_call", down),
+        patch.object(backend_cls, "store_result", down),
+    ):
+        job_id = life.submit()  # 202: no 500, no 503
+        job = life.wait_for(job_id)
 
-    (job,) = life.manager.list_jobs()
-    life.settle()
-    assert life.manager.get_job(job.job_id).status == JobStatus.FAILURE
-    assert life.ai.calls == 0
-
-
-# --- known gaps: proven, not fixed by #18/#19/#20 -----------------------------
+    assert job.status == JobStatus.SUCCESS
+    assert life.ai.calls == 1
 
 
-def test_gap_cancel_then_manual_retry_is_discarded_by_the_revoke(
+def test_cancelled_job_retry_is_refused_and_publishes_nothing(
     life: Lifecycle,
 ) -> None:
-    """cancel_job revokes the task id; retry_job re-dispatches the SAME id.
-
-    A worker that received the revoke keeps it for 3 hours (REVOKE_EXPIRES)
-    and silently discards the retry, so the job sits in RETRY with no task.
-    """
+    """cancel_job revokes the task id; a retry would re-dispatch the SAME id
+    and be discarded by every worker that saw the revoke. PR B makes
+    CANCELLED final instead."""
     life.ai.script = ["block"]
     job_id = life.submit()
     assert life.ai.running.wait(5)
@@ -341,12 +351,13 @@ def test_gap_cancel_then_manual_retry_is_discarded_by_the_revoke(
     life.settle()
     calls = life.ai.calls
 
-    life.service.retry_job(job_id)  # CANCELLED -> RETRY, publishes job_id again
-    life.settle(2.5)
+    with pytest.raises(JobRetryError, match="cancelled"):
+        life.service.retry_job(job_id)
+    life.settle()
 
     assert str(job_id) in worker_state.revoked
-    assert life.manager.get_job(job_id).status == JobStatus.RETRY  # stuck
-    assert life.ai.calls == calls  # the retry never ran
+    assert life.manager.get_job(job_id).status == JobStatus.CANCELLED
+    assert life.ai.calls == calls
 
 
 def test_gap_retry_publish_failure_strands_job_in_retry(life: Lifecycle) -> None:
@@ -371,59 +382,50 @@ def test_gap_retry_publish_failure_strands_job_in_retry(life: Lifecycle) -> None
     assert life.service.cancel_job(job_id).status == JobStatus.CANCELLED
 
 
-def test_gap_worker_cannot_record_started_leaves_job_pending(
+def test_worker_runs_even_if_it_cannot_write_the_result_backend(
     life: Lifecycle,
 ) -> None:
-    """task_track_started: the worker stores STARTED in the result backend
-    before the task body. If that write fails, the body never runs, the
-    message is acknowledged, and the job stays PENDING with no marker."""
-    # The backend object is per thread (app._local), so patch its class to
-    # reach the worker thread's instance.
-    backend_cls = type(celery_app.backend)
-    real = backend_cls.store_result
+    """task_track_started used to store STARTED before the body; a failing
+    write dropped the task unrun and left the job PENDING. With PR D the
+    worker never writes there."""
+    backend_cls = type(celery_app.backend)  # per-thread instances share it
 
-    def store_result(
-        self: Any, task_id: str, result: Any, state: str, *a: Any, **kw: Any
-    ) -> Any:
-        if state == "STARTED":
-            raise redis.exceptions.ConnectionError("Error 111 connecting to backend")
-        return real(self, task_id, result, state, *a, **kw)
+    def store_result(*_: Any, **__: Any) -> Any:
+        raise redis.exceptions.ConnectionError("Error 111 connecting to backend")
 
     with patch.object(backend_cls, "store_result", store_result):
-        job_id = life.submit()  # API side: broker accepted -> 202
-        life.settle(2.5)
+        job_id = life.submit()
+        job = life.wait_for(job_id)
 
-    job = life.manager.get_job(job_id)
-    assert job.status == JobStatus.PENDING
-    assert "dispatch" not in job.metadata  # nothing marks it as uncertain
-    assert life.ai.calls == 0  # no untracked execution, but no execution at all
-    life.settle()
-    assert life.manager.get_job(job_id).status == JobStatus.PENDING  # not redelivered
+    assert job.status == JobStatus.SUCCESS
+    assert life.ai.calls == 1
 
 
-def test_gap_concurrent_claims_are_not_atomic() -> None:
-    """Two deliveries that read the record before either writes both win the
-    claim: the store is read-modify-write, with no compare-and-set."""
+def test_concurrent_claims_are_atomic() -> None:
+    """Two deliveries that both read PENDING before either writes: the
+    compare-and-set lets exactly one claim it (PR A)."""
     store = FakeRedis()
     manager = TaskManager(RedisJobStore(client=store))  # type: ignore[arg-type]
     job = manager.create_job("t")
     both_read = threading.Barrier(2)
+    first_reads = [0]
+    lock = threading.Lock()
     real_get = store.get
 
     def get(key: str) -> str | None:
         value = real_get(key)
-        both_read.wait(5)  # force the interleaving: both read, then both write
+        with lock:
+            first_reads[0] += 1
+            wait = first_reads[0] <= 2
+        if wait:
+            both_read.wait(5)  # force the interleaving: both read, then both write
         return value
 
     store.get = get  # type: ignore[method-assign]
     outcomes: list[str] = []
 
     def claim() -> None:
-        try:
-            manager.acknowledge_receipt(job.job_id)
-            outcomes.append("claimed")
-        except JobStateError:
-            outcomes.append("refused")
+        outcomes.append(manager.claim_job(job.job_id).outcome.value)
 
     threads = [threading.Thread(target=claim) for _ in range(2)]
     for t in threads:
@@ -431,4 +433,5 @@ def test_gap_concurrent_claims_are_not_atomic() -> None:
     for t in threads:
         t.join(10)
 
-    assert outcomes == ["claimed", "claimed"]  # both deliveries own the job
+    assert sorted(outcomes) == ["claimed", "duplicate"]
+    assert manager.get_job(job.job_id).status == JobStatus.RECEIVED
