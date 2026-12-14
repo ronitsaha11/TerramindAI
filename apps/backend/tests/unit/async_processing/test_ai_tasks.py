@@ -59,7 +59,7 @@ def test_run_ai_inference_task_success(
 
     # Verify lifecycle updates
     job_id = uuid.UUID(job_id_str)
-    mock_task_manager.acknowledge_receipt.assert_called_once_with(job_id)
+    mock_task_manager.claim_job.assert_called_once_with(job_id)
     mock_task_manager.start_job.assert_called_once_with(job_id)
 
     # Verify progress was emitted

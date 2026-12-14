@@ -64,7 +64,8 @@ class Settings(BaseSettings):
 
     # Celery & Async Processing
     CELERY_BROKER_URL: str = "redis://localhost:6379/0"
-    CELERY_RESULT_BACKEND: str = "redis://localhost:6379/1"
+    # There is no CELERY_RESULT_BACKEND: Celery runs without a result backend
+    # (see async_processing/celery_app.py), so that variable is ignored.
     CELERY_TASK_SERIALIZER: str = "json"
     CELERY_RESULT_SERIALIZER: str = "json"
     CELERY_ACCEPT_CONTENT: list[str] = ["json"]
