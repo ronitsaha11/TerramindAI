@@ -7,6 +7,7 @@ through either path fails the test.
 """
 
 import logging
+import re
 from collections.abc import AsyncGenerator
 from typing import Any
 
@@ -48,6 +49,13 @@ DB_DOWN = sqlalchemy.exc.OperationalError(
 REDIS_DOWN = redis.exceptions.ConnectionError(
     "Error 111 connecting to redis://:" + SECRET_PASSWORD + "@redis-internal.example"
     ":6379/0. Connection refused."
+)
+
+# Error bodies carry random UUIDs (trace_id, job ids). About 1 in 2,150
+# contains "5432" or "6379", which made the leak check fail at random, so
+# identifiers are masked before the text is checked.
+_UUID = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE
 )
 
 
@@ -105,7 +113,7 @@ async def client(
 
 
 def _assert_nothing_sensitive(text: str) -> None:
-    lowered = text.lower()
+    lowered = _UUID.sub("<uuid>", text).lower()
     for fragment in SENSITIVE:
         assert fragment.lower() not in lowered, fragment
 
