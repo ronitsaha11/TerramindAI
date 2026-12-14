@@ -1,16 +1,21 @@
 import logging
+import socket
 import uuid
-from typing import Any, cast
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Any, NoReturn, cast
 
 import redis
 from celery import Celery, Task
-from kombu.exceptions import OperationalError
+from celery.signals import after_task_publish, before_task_publish
+from kombu.exceptions import ContentDisallowed, EncodeError, OperationalError
 
 from src.async_processing.enums import JobStatus
 from src.async_processing.exceptions import (
     InvalidJobOperationError,
     JobCancellationError,
     JobDispatchError,
+    JobDispatchUnconfirmedError,
     JobRetryError,
     JobStoreUnavailableError,
 )
@@ -20,16 +25,88 @@ from src.async_processing.registry import TaskRegistry
 
 logger = logging.getLogger(__name__)
 
-# What apply_async raises when the broker cannot be reached: kombu wraps
-# connection failures in OperationalError, and a raw client error can surface
-# unwrapped. Anything else, such as a payload that fails to serialize, is a
-# bug and stays a 500 rather than being reported as an outage.
-_BROKER_UNAVAILABLE = (
+# Errors that mean the queue infrastructure (broker or result backend) could not
+# be reached. kombu wraps connection failures in OperationalError, and Celery's
+# Redis result backend raises a bare RuntimeError once its reconnect attempts
+# run out, so the whole cause chain is inspected rather than just the outermost
+# exception. Anything else is a bug and stays a 500, never reported as an outage.
+_INFRASTRUCTURE_UNAVAILABLE = (
     OperationalError,
     redis.exceptions.ConnectionError,
     redis.exceptions.TimeoutError,
     ConnectionError,
     TimeoutError,
+    socket.gaierror,
+)
+
+# Raised while kombu prepares the message body, before anything is sent.
+_NEVER_SENT = (EncodeError, ContentDisallowed)
+
+
+def _caused_by(exc: BaseException, kinds: tuple[type[BaseException], ...]) -> bool:
+    """True if *exc* or anything in its cause/context chain is one of *kinds*."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, kinds):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
+
+
+# --- publication tracking ----------------------------------------------------
+#
+# Celery's send_task runs in this order (celery 5.6, app/base.py):
+#   1. result backend on_task_call  - the Redis backend subscribes to the
+#                                     task's result channel here
+#   2. before_task_publish signal
+#   3. producer.publish             - the only step that talks to the broker
+#   4. after_task_publish signal    - publish returned: the broker has it
+# So an exception is unambiguous everywhere except inside step 3. These two
+# receivers record how far a dispatch got. They are scoped to one dispatch
+# through a ContextVar, so they do nothing for any other publish, including
+# the worker's own retries.
+
+
+@dataclass
+class _PublishProgress:
+    task_id: str
+    started: bool = False
+    accepted: bool = False
+
+
+_current_publish: ContextVar[_PublishProgress | None] = ContextVar(
+    "terramind_current_publish", default=None
+)
+
+
+def _matching_publish(headers: dict[str, Any] | None) -> _PublishProgress | None:
+    progress = _current_publish.get()
+    if progress is None or not headers or headers.get("id") != progress.task_id:
+        return None
+    return progress
+
+
+def _on_before_publish(headers: dict[str, Any] | None = None, **_: Any) -> None:
+    progress = _matching_publish(headers)
+    if progress is not None:
+        progress.started = True
+
+
+def _on_after_publish(headers: dict[str, Any] | None = None, **_: Any) -> None:
+    progress = _matching_publish(headers)
+    if progress is not None:
+        progress.accepted = True
+
+
+# Strong references: a weakly held receiver could be collected, and a dispatch
+# would then wrongly look as if it never reached the broker.
+before_task_publish.connect(
+    _on_before_publish, weak=False, dispatch_uid="terramind.dispatch.before_publish"
+)
+after_task_publish.connect(
+    _on_after_publish, weak=False, dispatch_uid="terramind.dispatch.after_publish"
 )
 
 
@@ -85,19 +162,78 @@ class JobService:
     def _dispatch(
         self, task_func: Task, job_id: uuid.UUID, request_data: dict[str, Any]
     ) -> None:
-        """Queue the task; if the queue is unreachable, fail the job record.
+        """Queue the task exactly once, and record honestly how far it got.
 
-        Without this, a broker outage left the record PENDING (or RETRY)
-        forever: it showed in the job list but could never run.
+        The task is published at most once per call; nothing here ever calls
+        apply_async a second time. When something fails, what happens to the
+        job depends on whether the message could have reached the broker:
+
+        - certainly not (broker unreachable, or failure before publishing):
+          the job is marked FAILURE, so it does not sit PENDING forever;
+        - certainly yes (the broker accepted it): the job is left alone and
+          the submission succeeds, because the task is queued;
+        - unknown (the connection failed mid-publish): the job stays PENDING
+          with an "unconfirmed" marker. Failing it could misreport a task that
+          is about to run, and sending it again could run it twice.
+
+        Error text from the broker, result backend or job store can carry
+        connection URLs, so logs keep the exception type and responses use
+        fixed messages.
         """
+        try:
+            self._confirm_broker_reachable()
+        except Exception as exc:
+            # apply_async has not been called: nothing was published.
+            self._fail_unpublished(job_id, exc)
+
+        progress = _PublishProgress(task_id=str(job_id))
+        token = _current_publish.set(progress)
         try:
             task_func.apply_async(
                 kwargs={"job_id_str": str(job_id), "request_data": request_data},
                 task_id=str(job_id),
             )
-        except _BROKER_UNAVAILABLE as exc:
-            # The exception text can carry broker URLs, so neither the stored
-            # record nor the response repeats it; the log keeps the type only.
+        except Exception as exc:
+            if progress.accepted:
+                # Failed after the broker took the message, e.g. setting up a
+                # result handle. The task is queued; failing the job would
+                # contradict the worker that is about to run it.
+                logger.warning(
+                    "Job %s was queued, but a later step failed (%s); "
+                    "the job is left as dispatched.",
+                    job_id,
+                    type(exc).__name__,
+                )
+                return
+            if not progress.started or _caused_by(exc, _NEVER_SENT):
+                # Failed before the publish began (the Redis result backend
+                # subscribes first) or while serializing the body.
+                self._fail_unpublished(job_id, exc)
+            self._record_unconfirmed(job_id, exc)
+        finally:
+            _current_publish.reset(token)
+
+    def _confirm_broker_reachable(self) -> None:
+        """Make one round trip to the broker before publishing.
+
+        kombu connects lazily, inside publish, so a broker that is simply down
+        would otherwise fail mid-publish and be indistinguishable from a
+        message that was lost in flight. Checking first turns the common case,
+        broker unreachable, into a definite "not published".
+        """
+        with self._celery_app.producer_or_acquire() as producer:
+            producer.connection.ensure_connection(max_retries=1, interval_start=0)
+            # A pooled connection counts as connected even after the broker
+            # has gone away, so for the Redis transport (the only one this
+            # project configures) the channel's client is also pinged.
+            client = getattr(producer.channel, "client", None)
+            ping = getattr(client, "ping", None)
+            if callable(ping):
+                ping()
+
+    def _fail_unpublished(self, job_id: uuid.UUID, exc: Exception) -> NoReturn:
+        """Fail a job whose task was certainly not published, then raise."""
+        if _caused_by(exc, _INFRASTRUCTURE_UNAVAILABLE):
             logger.error(
                 "Could not queue job %s (%s); marking it FAILURE.",
                 job_id,
@@ -108,7 +244,7 @@ class JobService:
                     job_id, "The job queue was unavailable; the job was not started."
                 )
             except JobStoreUnavailableError:
-                # Broker and job store are both down (they share Redis by
+                # Queue and job store are both down (they share Redis by
                 # default). The task was not queued either way; the caller
                 # still gets the dispatch failure, not a 500.
                 logger.error(
@@ -116,18 +252,55 @@ class JobService:
                     job_id,
                 )
             raise JobDispatchError() from exc
+
+        # Not an outage: a bug such as an unserializable payload. It stays a
+        # 500, but the record must not sit PENDING for a task that was never
+        # queued, so it is failed on a best-effort basis.
+        logger.exception("Could not queue job %s: unexpected error.", job_id)
+        try:
+            self._task_manager.mark_dispatch_failed(
+                job_id, "The job could not be queued because of an internal error."
+            )
         except Exception:
-            # Not an outage: a bug such as an unserializable payload. It stays
-            # a 500, but the record must not sit PENDING for a task that was
-            # never queued, so it is failed on a best-effort basis.
-            logger.exception("Could not queue job %s: unexpected error.", job_id)
-            try:
-                self._task_manager.mark_dispatch_failed(
-                    job_id, "The job could not be queued because of an internal error."
+            logger.error("Job %s could not be marked FAILURE.", job_id)
+        raise exc
+
+    def _record_unconfirmed(self, job_id: uuid.UUID, exc: Exception) -> None:
+        """Flag a job whose publish outcome is unknown, then raise.
+
+        Never fails the job and never publishes again. Recovery is explicit:
+        if the message did arrive, the worker moves the job on; if not, the
+        job stays PENDING and flagged until it is cancelled, and cancelling
+        fences off a late delivery.
+        """
+        logger.error(
+            "Publication of job %s is unconfirmed (%s); it is left PENDING and "
+            "will not be sent again.",
+            job_id,
+            type(exc).__name__,
+        )
+        try:
+            job = self._task_manager.mark_dispatch_unconfirmed(job_id)
+        except Exception as store_exc:
+            logger.error(
+                "Job %s could not be flagged as unconfirmed (%s).",
+                job_id,
+                type(store_exc).__name__,
+            )
+        else:
+            if job.status not in (JobStatus.PENDING, JobStatus.RETRY):
+                # The worker has already picked it up: it was published.
+                logger.warning(
+                    "Job %s was picked up by a worker; publication confirmed.",
+                    job_id,
                 )
-            except Exception:
-                logger.error("Job %s could not be marked FAILURE.", job_id)
-            raise
+                return
+
+        if _caused_by(exc, _INFRASTRUCTURE_UNAVAILABLE):
+            raise JobDispatchUnconfirmedError(str(job_id)) from exc
+        # A bug inside the publish step: still a 500, but the job is flagged
+        # rather than failed, because the message may already be queued.
+        raise exc
 
     def get_job(self, job_id: uuid.UUID) -> JobRecord:
         """Retrieve a job record."""
