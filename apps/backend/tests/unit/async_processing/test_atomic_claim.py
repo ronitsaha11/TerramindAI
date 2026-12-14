@@ -498,3 +498,73 @@ def test_two_real_celery_deliveries_run_the_pipeline_once(
     job = manager.get_job(job_id)
     assert job.status is JobStatus.SUCCESS
     assert job.progress is not None and job.progress.percentage == 100.0
+
+
+# --- cancelled jobs on a real worker: revoked, final, never revived ------------
+
+
+class BlockingAI(CountingAI):
+    def __init__(self) -> None:
+        super().__init__()
+        self.running = threading.Event()
+        self.release = threading.Event()
+
+    async def execute_inference(self, request: Any) -> InferenceResult:
+        self.running.set()
+        assert self.release.wait(10)
+        return await super().execute_inference(request)
+
+
+def test_cancelled_job_is_revoked_refuses_retry_and_ignores_stale_delivery(
+    celery_worker_app: Celery,
+) -> None:
+    from celery.worker import state as worker_state
+
+    from src.async_processing.exceptions import JobRetryError
+
+    manager = TaskManager(RedisJobStore(client=AtomicFakeRedis()))  # type: ignore[arg-type]
+    registry = MagicMock()
+    registry.lookup.return_value = ai_tasks.run_ai_inference_task
+    service = JobService(manager, registry, celery_worker_app)
+    ai = BlockingAI()
+    request = {
+        "project_id": str(uuid.uuid4()),
+        "scene_id": "scene-1",
+        "model_id": "segformer-b0",
+        "parameters": {"raw_data": [[0, 255]]},
+    }
+    real_apply = ai_tasks.run_ai_inference_task.apply_async
+    published: list[str] = []
+
+    def counting_apply(*args: Any, **kwargs: Any) -> Any:
+        published.append(kwargs["task_id"])
+        return real_apply(*args, **kwargs)
+
+    with (
+        patch.object(ai_tasks, "get_task_manager", return_value=manager),
+        patch.object(ai_tasks, "_build_ai_service", return_value=ai),
+        patch.object(ai_tasks.run_ai_inference_task, "apply_async", counting_apply),
+    ):
+        job_id = service.submit_ai_inference(dict(request))
+        assert ai.running.wait(10)
+        service.cancel_job(job_id)
+        ai.release.set()
+        time.sleep(1.0)
+        assert manager.get_job(job_id).status is JobStatus.CANCELLED
+        assert str(job_id) in worker_state.revoked  # the worker saw the revoke
+
+        with pytest.raises(JobRetryError, match="cancelled"):
+            service.retry_job(job_id)
+        assert published == [str(job_id)]  # the retry published nothing
+
+        # A stale copy of the message, even on a worker that never saw the
+        # revoke, is refused by the claim.
+        worker_state.revoked.discard(str(job_id))
+        counting_apply(
+            kwargs={"job_id_str": str(job_id), "request_data": dict(request)},
+            task_id=str(job_id),
+        )
+        time.sleep(1.0)
+
+    assert manager.get_job(job_id).status is JobStatus.CANCELLED
+    assert ai.calls == 1  # only the run that was cancelled mid-flight

@@ -32,7 +32,7 @@ from celery.exceptions import Retry
 from src.ai.exceptions import InferenceValidationError, ModelLoadError
 from src.ai.models import InferenceResult, PredictionMetadata
 from src.async_processing.enums import JobStatus
-from src.async_processing.exceptions import TaskExecutionError
+from src.async_processing.exceptions import JobRetryError, TaskExecutionError
 from src.async_processing.interfaces import InMemoryJobStore
 from src.async_processing.manager import TaskManager
 from src.async_processing.models import JobProgress
@@ -260,15 +260,22 @@ def test_manual_retry_of_a_failed_job_runs_to_success(worker: Worker) -> None:
     assert worker.executions == 2
 
 
-def test_manual_retry_of_a_cancelled_job_runs_to_success(worker: Worker) -> None:
+def test_manual_retry_of_a_cancelled_job_is_refused(worker: Worker) -> None:
+    # This used to "run to success" here only because the fake queue ignores
+    # revocation. A real worker discards the re-dispatched, revoked task id,
+    # so the job sat in RETRY forever. Cancelled is now final.
     job_id = worker.submit()
     worker.service.cancel_job(job_id)
+    messages = len(worker.queue.messages)
 
-    worker.service.retry_job(job_id)
-    worker.deliver()
+    with pytest.raises(JobRetryError, match="cancelled"):
+        worker.service.retry_job(job_id)
 
-    assert _status(worker, job_id) == JobStatus.SUCCESS
-    assert worker.executions == 1
+    assert len(worker.queue.messages) == messages  # nothing dispatched
+    assert _status(worker, job_id) == JobStatus.CANCELLED
+    worker.deliver_refused()  # the stale original message
+    assert _status(worker, job_id) == JobStatus.CANCELLED
+    assert worker.executions == 0
 
 
 def test_manual_retry_that_fails_again_ends_in_failure(worker: Worker) -> None:
