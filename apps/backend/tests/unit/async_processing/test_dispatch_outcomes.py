@@ -11,6 +11,7 @@ publish. That order is what lets a failure be classified as "certainly not
 queued", "certainly queued" or "unknown".
 """
 
+import re
 import uuid
 from collections.abc import AsyncGenerator, Iterator
 from typing import Any
@@ -43,6 +44,13 @@ from src.main import app as fastapi_app
 SENSITIVE = ("127.0.0.1", "redis://", "redis-internal", "Error 111", "6379")
 REFUSED = redis.exceptions.ConnectionError(
     "Error 111 connecting to redis-internal.example:6379. Connection refused."
+)
+
+# Error bodies carry random UUIDs (trace_id, job ids). About 1 in 2,150
+# contains "5432" or "6379", which made the leak check fail at random, so
+# identifiers are masked before the text is checked.
+_UUID = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE
 )
 
 
@@ -145,6 +153,7 @@ def _backend_retry_limit(*_: Any, **__: Any) -> None:
 
 
 def _assert_no_leak(text: str) -> None:
+    text = _UUID.sub("<uuid>", text)
     for fragment in SENSITIVE:
         assert fragment not in text, fragment
 
