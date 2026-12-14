@@ -1,8 +1,13 @@
+import threading
 from typing import Protocol
 from uuid import UUID
 
 from src.async_processing.exceptions import JobNotFoundError
 from src.async_processing.models import JobRecord
+
+# Opaque token for the version of a record that was read. A store hands one out
+# with every read_job and only accepts a replace_job carrying the current one.
+JobVersion = str
 
 
 class JobStoreProtocol(Protocol):
@@ -15,8 +20,29 @@ class JobStoreProtocol(Protocol):
         """Persist a new job record."""
         ...
 
-    def update_job(self, job: JobRecord) -> None:
-        """Update an existing job record."""
+    def read_job(self, job_id: UUID) -> tuple[JobRecord, JobVersion]:
+        """
+        Retrieve a job record together with a token for its current version.
+
+        Raises:
+            JobNotFoundError: If the job does not exist.
+        """
+        ...
+
+    def replace_job(self, job: JobRecord, expected: JobVersion) -> bool:
+        """
+        Atomically replace a record, but only if it is still at ``expected``.
+
+        There is deliberately no unconditional update: every state change must
+        prove it was decided on the latest record, so two writers can never
+        both win.
+
+        Returns:
+            True if replaced; False if another writer changed it first.
+
+        Raises:
+            JobNotFoundError: If the job no longer exists.
+        """
         ...
 
     def get_job(self, job_id: UUID) -> JobRecord:
@@ -43,24 +69,37 @@ class InMemoryJobStore:
     """
 
     def __init__(self) -> None:
-        self._store: dict[UUID, JobRecord] = {}
+        self._store: dict[UUID, tuple[JobRecord, int]] = {}
+        self._lock = threading.Lock()
 
     def create_job(self, job: JobRecord) -> None:
-        self._store[job.job_id] = job
+        with self._lock:
+            self._store[job.job_id] = (job, 0)
 
-    def update_job(self, job: JobRecord) -> None:
-        if job.job_id not in self._store:
-            raise JobNotFoundError(f"Job {job.job_id} not found in store")
-        self._store[job.job_id] = job
+    def read_job(self, job_id: UUID) -> tuple[JobRecord, JobVersion]:
+        with self._lock:
+            if job_id not in self._store:
+                raise JobNotFoundError(f"Job {job_id} not found in store")
+            job, revision = self._store[job_id]
+            return job, str(revision)
+
+    def replace_job(self, job: JobRecord, expected: JobVersion) -> bool:
+        with self._lock:
+            if job.job_id not in self._store:
+                raise JobNotFoundError(f"Job {job.job_id} not found in store")
+            _, revision = self._store[job.job_id]
+            if str(revision) != expected:
+                return False
+            self._store[job.job_id] = (job, revision + 1)
+            return True
 
     def get_job(self, job_id: UUID) -> JobRecord:
-        if job_id not in self._store:
-            raise JobNotFoundError(f"Job {job_id} not found in store")
-        return self._store[job_id]
+        return self.read_job(job_id)[0]
 
     def delete_job(self, job_id: UUID) -> None:
-        if job_id in self._store:
-            del self._store[job_id]
+        with self._lock:
+            self._store.pop(job_id, None)
 
     def list_jobs(self) -> list[JobRecord]:
-        return list(self._store.values())
+        with self._lock:
+            return [job for job, _ in self._store.values()]

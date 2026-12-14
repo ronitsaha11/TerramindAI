@@ -6,7 +6,7 @@ from uuid import UUID
 import redis
 
 from src.async_processing.exceptions import JobNotFoundError, JobStoreUnavailableError
-from src.async_processing.interfaces import JobStoreProtocol
+from src.async_processing.interfaces import JobStoreProtocol, JobVersion
 from src.async_processing.models import JobRecord
 from src.core.config import settings
 
@@ -18,6 +18,24 @@ logger = logging.getLogger(__name__)
 # deliberately left to surface as a 500.
 _UNAVAILABLE = (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError)
 
+# Compare-and-set for one job record. Redis runs a script without interleaving
+# any other command, so "is it still what I read?" and "replace it" cannot be
+# split by another writer. Comparing the whole stored value needs no extra
+# version field, so records written before this existed work unchanged.
+# Returns 1 when swapped, 0 when the record changed since it was read, and -1
+# when it no longer exists.
+_COMPARE_AND_SET = """
+local current = redis.call('GET', KEYS[1])
+if not current then
+    return -1
+end
+if current ~= ARGV[1] then
+    return 0
+end
+redis.call('SET', KEYS[1], ARGV[2])
+return 1
+"""
+
 
 class RedisJobStore(JobStoreProtocol):
     """
@@ -26,7 +44,13 @@ class RedisJobStore(JobStoreProtocol):
     """
 
     def __init__(self, client: "redis.Redis | None" = None) -> None:
-        self.redis = client or redis.from_url(settings.REDIS_URL, decode_responses=True)
+        # "is not None", never "or": a test double with no data can be falsy,
+        # and "or" would then silently connect to the real Redis instead.
+        self.redis = (
+            client
+            if client is not None
+            else redis.from_url(settings.REDIS_URL, decode_responses=True)
+        )
         self.prefix = "job:"
 
     def _key(self, job_id: UUID) -> str:
@@ -51,11 +75,27 @@ class RedisJobStore(JobStoreProtocol):
         with self._available("create_job"):
             self.redis.set(self._key(job.job_id), job.model_dump_json())
 
-    def update_job(self, job: JobRecord) -> None:
-        with self._available("update_job"):
-            if not self.redis.exists(self._key(job.job_id)):
-                raise JobNotFoundError(f"Job {job.job_id} not found in store")
-            self.redis.set(self._key(job.job_id), job.model_dump_json())
+    def read_job(self, job_id: UUID) -> tuple[JobRecord, JobVersion]:
+        with self._available("read_job"):
+            data = self.redis.get(self._key(job_id))
+        if not data:
+            raise JobNotFoundError(f"Job {job_id} not found in store")
+        # The raw stored value is the version: any write changes it.
+        version = data if isinstance(data, str) else data.decode()
+        return JobRecord.model_validate_json(version), version
+
+    def replace_job(self, job: JobRecord, expected: JobVersion) -> bool:
+        with self._available("replace_job"):
+            swapped = self.redis.eval(
+                _COMPARE_AND_SET,
+                1,
+                self._key(job.job_id),
+                expected,
+                job.model_dump_json(),
+            )
+        if swapped == -1:
+            raise JobNotFoundError(f"Job {job.job_id} not found in store")
+        return bool(swapped == 1)
 
     def get_job(self, job_id: UUID) -> JobRecord:
         with self._available("get_job"):

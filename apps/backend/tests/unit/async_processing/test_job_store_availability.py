@@ -68,6 +68,16 @@ class FakeRedis:
         prefix = pattern.rstrip("*")
         return [k for k in self.data if k.startswith(prefix)]
 
+    def eval(self, script: str, numkeys: int, key: str, expected: str, new: str) -> int:
+        """The job store's compare-and-set script, with Redis's semantics."""
+        self._check()
+        if key not in self.data:
+            return -1
+        if self.data[key] != expected:
+            return 0
+        self.data[key] = new
+        return 1
+
 
 class FakeTask:
     """Stands in for a Celery task; records dispatches or raises on demand."""
