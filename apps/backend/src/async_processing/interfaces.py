@@ -1,9 +1,11 @@
+import datetime
 import threading
 from typing import Protocol
 from uuid import UUID
 
 from src.async_processing.exceptions import JobNotFoundError
 from src.async_processing.models import JobRecord
+from src.async_processing.retry_intent import index_score
 
 # Opaque token for the version of a record that was read. A store hands one out
 # with every read_job and only accepts a replace_job carrying the current one.
@@ -62,6 +64,14 @@ class JobStoreProtocol(Protocol):
         """Retrieve all job records."""
         ...
 
+    def due_retry_jobs(self, until: datetime.datetime, limit: int) -> list[UUID]:
+        """Jobs owed a retry whose next check is at or before ``until``.
+
+        At most ``limit``, earliest first. Kept in step with the records by
+        every replace_job, so it lists exactly the jobs in RETRY with an intent.
+        """
+        ...
+
 
 class InMemoryJobStore:
     """
@@ -103,3 +113,13 @@ class InMemoryJobStore:
     def list_jobs(self) -> list[JobRecord]:
         with self._lock:
             return [job for job, _ in self._store.values()]
+
+    def due_retry_jobs(self, until: datetime.datetime, limit: int) -> list[UUID]:
+        with self._lock:
+            scored = [
+                (score, job.job_id)
+                for job, _ in self._store.values()
+                if (score := index_score(job)) is not None
+                and score <= until.timestamp()
+            ]
+        return [job_id for _, job_id in sorted(scored)[:limit]]

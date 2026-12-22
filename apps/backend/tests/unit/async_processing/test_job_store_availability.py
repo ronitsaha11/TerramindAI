@@ -29,6 +29,7 @@ from src.async_processing.manager import TaskManager
 from src.async_processing.redis_store import RedisJobStore
 from src.async_processing.service import JobService
 from src.main import app
+from tests.unit.async_processing.redis_cas import compare_and_set, range_by_score
 
 # What redis-py raises when the host is unreachable; the host must not leak.
 UNREACHABLE = (
@@ -41,6 +42,7 @@ class FakeRedis:
 
     def __init__(self) -> None:
         self.data: dict[str, str] = {}
+        self.zsets: dict[str, dict[str, float]] = {}
         self.failure: BaseException | None = None
 
     def _check(self) -> None:
@@ -68,15 +70,20 @@ class FakeRedis:
         prefix = pattern.rstrip("*")
         return [k for k in self.data if k.startswith(prefix)]
 
-    def eval(self, script: str, numkeys: int, key: str, expected: str, new: str) -> int:
+    def eval(self, script: str, numkeys: int, *args: Any) -> int:
         """The job store's compare-and-set script, with Redis's semantics."""
         self._check()
-        if key not in self.data:
-            return -1
-        if self.data[key] != expected:
-            return 0
-        self.data[key] = new
-        return 1
+        return compare_and_set(self.data, self.zsets, numkeys, args)
+
+    def zrangebyscore(
+        self, key: str, low: str, high: float, start: int, num: int
+    ) -> list[str]:
+        self._check()
+        return range_by_score(self.zsets, key, high, num)
+
+    def zrem(self, key: str, member: str) -> None:
+        self._check()
+        self.zsets.get(key, {}).pop(member, None)
 
 
 class FakeTask:

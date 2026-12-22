@@ -17,11 +17,17 @@ from src.async_processing.exceptions import (
     JobDispatchError,
     JobDispatchUnconfirmedError,
     JobRetryError,
+    JobStateError,
     JobStoreUnavailableError,
 )
 from src.async_processing.manager import TaskManager
 from src.async_processing.models import JobProgress, JobRecord
 from src.async_processing.registry import TaskRegistry
+from src.async_processing.retry_intent import (
+    IntentState,
+    RetryIntent,
+    attempt_of,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -155,12 +161,16 @@ class JobService:
         )
 
         # 3. Dispatch the registered Celery task, reusing the job id as task id.
-        self._dispatch(task_func, job.job_id, payload)
+        self._dispatch(task_func, job.job_id, payload, attempt_of(job))
 
         return job.job_id
 
     def _dispatch(
-        self, task_func: Task, job_id: uuid.UUID, request_data: dict[str, Any]
+        self,
+        task_func: Task,
+        job_id: uuid.UUID,
+        request_data: dict[str, Any],
+        attempt: int,
     ) -> None:
         """Queue the task exactly once, and record honestly how far it got.
 
@@ -179,6 +189,9 @@ class JobService:
         Error text from the broker, result backend or job store can carry
         connection URLs, so logs keep the exception type and responses use
         fixed messages.
+
+        The message carries the job's attempt, so only it can claim this run
+        of the job.
         """
         try:
             self._confirm_broker_reachable()
@@ -190,7 +203,11 @@ class JobService:
         token = _current_publish.set(progress)
         try:
             task_func.apply_async(
-                kwargs={"job_id_str": str(job_id), "request_data": request_data},
+                kwargs={
+                    "job_id_str": str(job_id),
+                    "request_data": request_data,
+                    "attempt": attempt,
+                },
                 task_id=str(job_id),
             )
         except Exception as exc:
@@ -338,11 +355,28 @@ class JobService:
                 f"Cannot cancel job in terminal state {job.status.value}"
             )
 
-        # Revoke task in Celery
-        self._celery_app.control.revoke(str(job_id), terminate=True)
+        # The record first. If a worker finishes or fails the job in the
+        # meantime, this is refused and nothing is revoked: a revoked task id
+        # is discarded by every worker that saw the revoke, so revoking a job
+        # that then ends up FAILURE would silently drop its manual retry.
+        cancelled = self._task_manager.cancel_job(job_id)
 
-        # Update lifecycle
-        return self._task_manager.cancel_job(job_id)
+        # Then stop the work in Celery. Cancelling does not depend on it: no
+        # worker can move a CANCELLED job, and its owed retry is gone. If the
+        # broker is unreachable, a running task finishes but its writes are
+        # refused, so its result is discarded.
+        try:
+            self._celery_app.control.revoke(str(job_id), terminate=True)
+        except Exception as exc:
+            if not _caused_by(exc, _INFRASTRUCTURE_UNAVAILABLE):
+                raise
+            logger.warning(
+                "Job %s cancelled, but the revoke was not sent (%s); a running "
+                "task will finish and its result will be discarded.",
+                job_id,
+                type(exc).__name__,
+            )
+        return cancelled
 
     def retry_job(self, job_id: uuid.UUID) -> JobRecord:
         """Manually retry a failed job."""
@@ -379,5 +413,22 @@ class JobService:
         # Record the state change before dispatching, so a rejected transition
         # can never leave a task queued behind an error response.
         updated = self._task_manager.requeue_for_retry(job_id)
-        self._dispatch(task_func, job_id, job.metadata["request_data"])
+        attempt = attempt_of(updated)
+        self._dispatch(task_func, job_id, job.metadata["request_data"], attempt)
+
+        # Published: the reconciler leaves it alone unless it goes unclaimed.
+        def published(intent: RetryIntent) -> RetryIntent | None:
+            if intent.state is not IntentState.SCHEDULED:
+                return None
+            return intent.model_copy(
+                update={
+                    "state": IntentState.PUBLISHED,
+                    "publish_count": intent.publish_count + 1,
+                }
+            )
+
+        try:
+            self._task_manager.amend_retry(job_id, attempt, published)
+        except (JobStoreUnavailableError, JobStateError):
+            pass  # only a hint for the reconciler; the retry is queued
         return updated
