@@ -34,10 +34,12 @@ from src.async_processing.celery_app import app as celery_app
 from src.async_processing.enums import JobStatus
 from src.async_processing.exceptions import JobRetryError
 from src.async_processing.manager import TaskManager
+from src.async_processing.reconciler import Outcome, RetryReconciler
 from src.async_processing.redis_store import RedisJobStore
 from src.async_processing.service import JobService
 from src.async_processing.tasks import ai_tasks
 from src.async_processing.tasks.ai_tasks import run_ai_inference_task
+from tests.unit.async_processing.redis_cas import compare_and_set, range_by_score
 
 TERMINAL = {JobStatus.SUCCESS, JobStatus.FAILURE, JobStatus.CANCELLED}
 
@@ -47,6 +49,7 @@ class FakeRedis:
 
     def __init__(self) -> None:
         self.data: dict[str, str] = {}
+        self.zsets: dict[str, dict[str, float]] = {}
         self.lock = threading.Lock()
 
     def set(self, key: str, value: str) -> None:
@@ -69,15 +72,16 @@ class FakeRedis:
         with self.lock:
             return [k for k in self.data if k.startswith(pattern.rstrip("*"))]
 
-    def eval(self, script: str, numkeys: int, key: str, expected: str, new: str) -> int:
+    def eval(self, script: str, numkeys: int, *args: Any) -> int:
         """The job store's compare-and-set script, atomic like Redis."""
         with self.lock:
-            if key not in self.data:
-                return -1
-            if self.data[key] != expected:
-                return 0
-            self.data[key] = new
-            return 1
+            return compare_and_set(self.data, self.zsets, numkeys, args)
+
+    def zrangebyscore(
+        self, key: str, low: str, high: float, start: int, num: int
+    ) -> list[str]:
+        with self.lock:
+            return range_by_score(self.zsets, key, high, num)
 
 
 @dataclass
@@ -360,9 +364,12 @@ def test_cancelled_job_retry_is_refused_and_publishes_nothing(
     assert life.ai.calls == calls
 
 
-def test_gap_retry_publish_failure_strands_job_in_retry(life: Lifecycle) -> None:
-    """mark_retry runs, then Task.retry cannot publish: Celery raises
-    Reject(requeue=False), the message is dropped, the job stays RETRY."""
+def test_retry_publish_failure_is_recovered_by_the_reconciler(
+    life: Lifecycle,
+) -> None:
+    """mark_retry records the owed retry, then Task.retry cannot publish:
+    Celery raises Reject(requeue=False) and drops the message. The job waits
+    in RETRY with the retry recorded, and the reconciler publishes it."""
     life.ai.script = ["transient"]
     real = Signature.apply_async
 
@@ -376,10 +383,18 @@ def test_gap_retry_publish_failure_strands_job_in_retry(life: Lifecycle) -> None
         life.wait_for(job_id, JobStatus.RETRY)
         life.settle()
 
-    assert life.manager.get_job(job_id).status == JobStatus.RETRY  # stranded
-    assert life.ai.calls == 1
-    # Recovery that IS safe today: cancel fences the id; a new submission runs.
-    assert life.service.cancel_job(job_id).status == JobStatus.CANCELLED
+    job = life.manager.get_job(job_id)
+    assert job.status == JobStatus.RETRY and life.ai.calls == 1
+    assert job.metadata["retry"]["attempt"] == 1  # owed, not lost
+
+    registry = MagicMock()
+    registry.lookup.return_value = run_ai_inference_task
+    outcome = RetryReconciler(life.manager, registry, owner="matrix").run_once()
+
+    assert outcome.outcomes == {job_id: Outcome.PUBLISHED}
+    assert life.wait_for(job_id).status == JobStatus.SUCCESS
+    life.settle()
+    assert life.ai.calls == 2
 
 
 def test_worker_runs_even_if_it_cannot_write_the_result_backend(

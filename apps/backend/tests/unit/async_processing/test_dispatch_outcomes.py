@@ -39,6 +39,7 @@ from src.async_processing.manager import TaskManager
 from src.async_processing.redis_store import RedisJobStore
 from src.async_processing.service import JobService
 from src.main import app as fastapi_app
+from tests.unit.async_processing.redis_cas import compare_and_set
 
 # Text a real failure carries; none of it may reach a client.
 SENSITIVE = ("127.0.0.1", "redis://", "redis-internal", "Error 111", "6379")
@@ -59,6 +60,7 @@ class FakeRedis:
 
     def __init__(self) -> None:
         self.data: dict[str, str] = {}
+        self.zsets: dict[str, dict[str, float]] = {}
         self.failure: BaseException | None = None
 
     def _check(self) -> None:
@@ -85,15 +87,10 @@ class FakeRedis:
         self._check()
         return [k for k in self.data if k.startswith(pattern.rstrip("*"))]
 
-    def eval(self, script: str, numkeys: int, key: str, expected: str, new: str) -> int:
+    def eval(self, script: str, numkeys: int, *args: Any) -> int:
         """The job store's compare-and-set script, with Redis's semantics."""
         self._check()
-        if key not in self.data:
-            return -1
-        if self.data[key] != expected:
-            return 0
-        self.data[key] = new
-        return 1
+        return compare_and_set(self.data, self.zsets, numkeys, args)
 
 
 class Harness:
@@ -106,7 +103,11 @@ class Harness:
         self.celery.conf.broker_connection_retry_on_startup = False
 
         @self.celery.task(name="dispatch_tests.run_job")
-        def run_job(job_id_str: str, request_data: dict[str, Any]) -> None:
+        def run_job(
+            job_id_str: str,
+            request_data: dict[str, Any],
+            attempt: int | None = None,
+        ) -> None:
             pass
 
         self.task: Task = run_job
