@@ -630,7 +630,13 @@ def no_real_redis(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, ...]]:
 
 
 @pytest.fixture
-def celery_worker_app(no_real_redis: list[tuple[Any, ...]]) -> Iterator[Celery]:
+def celery_worker_app(
+    no_real_redis: list[tuple[Any, ...]], monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Celery]:
+    # Celery reads these environment variables in preference to app.conf, so
+    # where they are set (a container) the overrides below would be ignored.
+    monkeypatch.delenv("CELERY_BROKER_URL", raising=False)
+    monkeypatch.delenv("CELERY_RESULT_BACKEND", raising=False)
     app = ai_tasks.app
     keys = ("broker_url", "result_backend", "broker_connection_retry_on_startup")
     saved = {key: app.conf[key] for key in keys}
