@@ -1,4 +1,5 @@
 from celery import Celery
+from celery.backends.base import DisabledBackend
 
 from src.async_processing.celery_app import app
 from src.async_processing.config import get_celery_config
@@ -23,7 +24,7 @@ def test_celery_config_mapping():
     config = get_celery_config()
 
     assert config["broker_url"] == settings.CELERY_BROKER_URL
-    assert config["result_backend"] == settings.CELERY_RESULT_BACKEND
+    assert "result_backend" not in config  # Celery runs without one
     assert config["task_serializer"] == "json"
     assert config["result_serializer"] == "json"
     assert config["accept_content"] == ["json"]
@@ -37,13 +38,14 @@ def test_celery_config_mapping():
 def test_celery_app_configuration_applied():
     """Verify that strict override settings were applied to the singleton."""
     # Check overrides
-    assert app.conf.task_track_started is True
+    assert app.conf.task_track_started is False
     assert app.conf.task_acks_late is True
-    assert app.conf.task_ignore_result is False
+    assert app.conf.task_ignore_result is True
+    assert app.conf.task_store_errors_even_if_ignored is False
+    assert type(app.backend) is DisabledBackend
 
     # Check mappings
     assert app.conf.broker_url == settings.CELERY_BROKER_URL
-    assert app.conf.result_backend == settings.CELERY_RESULT_BACKEND
     assert app.conf.task_serializer == "json"
     assert app.conf.result_serializer == "json"
     assert app.conf.accept_content == ["json"]

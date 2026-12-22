@@ -59,6 +59,8 @@ def job_in_state(manager: TaskManager, *path: JobStatus) -> uuid.UUID:
             manager.start_job(job.job_id)
         elif status == JobStatus.FAILURE:
             manager.mark_failure(job.job_id, "boom")
+        elif status == JobStatus.SUCCESS:
+            manager.mark_success(job.job_id, "local://result")
         elif status == JobStatus.CANCELLED:
             manager.cancel_job(job.job_id)
         elif status == JobStatus.RETRY:
@@ -75,7 +77,11 @@ def test_submit_dispatches_with_job_id_as_task_id(manager: TaskManager) -> None:
 
     assert task.calls == [
         {
-            "kwargs": {"job_id_str": str(job_id), "request_data": {"x": 1}},
+            "kwargs": {
+                "job_id_str": str(job_id),
+                "request_data": {"x": 1},
+                "attempt": 0,
+            },
             "task_id": str(job_id),
         }
     ]
@@ -101,14 +107,10 @@ def test_submit_with_broker_down_fails_the_job_instead_of_leaving_it_pending(
 # --- manual retry ----------------------------------------------------------
 
 
-@pytest.mark.parametrize("terminal", [JobStatus.FAILURE, JobStatus.CANCELLED])
-def test_retry_requeues_a_failed_or_cancelled_job_and_dispatches_once(
-    manager: TaskManager, terminal: JobStatus
+def test_retry_requeues_a_failed_job_and_dispatches_once(
+    manager: TaskManager,
 ) -> None:
-    path = (
-        (JobStatus.STARTED, terminal) if terminal == JobStatus.FAILURE else (terminal,)
-    )
-    job_id = job_in_state(manager, *path)
+    job_id = job_in_state(manager, JobStatus.STARTED, JobStatus.FAILURE)
     task = FakeTask()
 
     updated = make_service(manager, task).retry_job(job_id)
@@ -136,11 +138,39 @@ def test_retry_of_an_active_job_is_rejected_without_dispatching(
     before = manager.get_job(job_id).status
     task = FakeTask()
 
-    with pytest.raises(JobRetryError, match="Only failed or cancelled"):
+    with pytest.raises(JobRetryError, match="Only failed jobs"):
         make_service(manager, task).retry_job(job_id)
 
     assert task.calls == []  # no second execution queued
     assert manager.get_job(job_id).status == before
+
+
+@pytest.mark.parametrize("started", [False, True], ids=["pending", "running"])
+def test_retry_of_a_cancelled_job_is_a_conflict_and_dispatches_nothing(
+    manager: TaskManager, started: bool
+) -> None:
+    path = (JobStatus.STARTED,) if started else ()
+    job_id = job_in_state(manager, *path, JobStatus.CANCELLED)
+    before = manager.get_job(job_id)
+    task = FakeTask()
+
+    # The jobs API answers every JobRetryError with 409 Conflict.
+    with pytest.raises(JobRetryError, match="cancelled and cannot be retried"):
+        make_service(manager, task).retry_job(job_id)
+
+    assert task.calls == []
+    assert manager.get_job(job_id) == before
+
+
+def test_success_cannot_be_requeued(manager: TaskManager) -> None:
+    job_id = job_in_state(manager, JobStatus.STARTED, JobStatus.SUCCESS)
+    task = FakeTask()
+
+    with pytest.raises(JobRetryError, match="successfully completed"):
+        make_service(manager, task).retry_job(job_id)
+
+    assert task.calls == []
+    assert manager.get_job(job_id).status == JobStatus.SUCCESS
 
 
 def test_retry_with_broker_down_marks_the_job_failed(manager: TaskManager) -> None:
@@ -175,3 +205,25 @@ def test_dispatch_failure_cannot_be_recorded_for_a_running_job(
         manager.mark_dispatch_failed(job_id, "x")
 
     assert manager.get_job(job_id).status == JobStatus.STARTED
+
+
+def test_worker_can_claim_a_retry_job_but_not_a_failed_or_cancelled_one(
+    manager: TaskManager,
+) -> None:
+    retrying = job_in_state(manager, JobStatus.STARTED, JobStatus.RETRY)
+    failed = job_in_state(manager, JobStatus.STARTED, JobStatus.FAILURE)
+    cancelled = job_in_state(manager, JobStatus.CANCELLED)
+
+    # A redelivered task claims a RETRY job just as it claims a PENDING one.
+    assert manager.acknowledge_receipt(retrying).status == JobStatus.RECEIVED
+    assert manager.start_job(retrying).status == JobStatus.STARTED
+
+    for job_id, status in (
+        (failed, JobStatus.FAILURE),
+        (cancelled, JobStatus.CANCELLED),
+    ):
+        with pytest.raises(JobStateError):
+            manager.acknowledge_receipt(job_id)
+        with pytest.raises(JobStateError):
+            manager.start_job(job_id)
+        assert manager.get_job(job_id).status == status

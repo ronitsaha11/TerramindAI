@@ -12,7 +12,6 @@ def get_celery_config() -> dict[str, Any]:
     """
     return {
         "broker_url": settings.CELERY_BROKER_URL,
-        "result_backend": settings.CELERY_RESULT_BACKEND,
         "task_serializer": settings.CELERY_TASK_SERIALIZER,
         "result_serializer": settings.CELERY_RESULT_SERIALIZER,
         "accept_content": settings.CELERY_ACCEPT_CONTENT,

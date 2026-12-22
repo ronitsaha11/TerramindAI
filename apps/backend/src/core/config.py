@@ -64,7 +64,8 @@ class Settings(BaseSettings):
 
     # Celery & Async Processing
     CELERY_BROKER_URL: str = "redis://localhost:6379/0"
-    CELERY_RESULT_BACKEND: str = "redis://localhost:6379/1"
+    # There is no CELERY_RESULT_BACKEND: Celery runs without a result backend
+    # (see async_processing/celery_app.py), so that variable is ignored.
     CELERY_TASK_SERIALIZER: str = "json"
     CELERY_RESULT_SERIALIZER: str = "json"
     CELERY_ACCEPT_CONTENT: list[str] = ["json"]
@@ -73,6 +74,20 @@ class Settings(BaseSettings):
     CELERY_RESULT_EXPIRES: int = 3600
     CELERY_DEFAULT_QUEUE: str = "celery"
     CELERY_WORKER_PREFETCH_MULTIPLIER: int = 1
+
+    # Retry recovery (src/async_processing/reconciler.py). A retry owed to a job
+    # is recorded on the job; the reconciler publishes it if the worker's own
+    # publish failed or was lost.
+    # Seconds after a retry is due before it is treated as lost and re-published.
+    RETRY_PUBLISH_GRACE_SECONDS: float = 60.0
+    # Seconds between reconciler passes (jittered), and jobs handled per pass.
+    RETRY_RECONCILER_INTERVAL_SECONDS: float = 5.0
+    RETRY_RECONCILER_BATCH_SIZE: int = 50
+    # How long a reconciler owns a job it is publishing; a crashed reconciler's
+    # jobs are taken over once this expires.
+    RETRY_RECONCILER_LEASE_SECONDS: float = 30.0
+    # Upper bound for the backoff after failed publishes or an unreachable store.
+    RETRY_RECONCILER_MAX_BACKOFF_SECONDS: float = 300.0
 
     model_config = SettingsConfigDict(
         env_file=".env", env_file_encoding="utf-8", extra="ignore"

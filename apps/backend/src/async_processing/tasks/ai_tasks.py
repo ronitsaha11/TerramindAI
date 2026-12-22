@@ -15,10 +15,11 @@ from src.api.dependencies import (
     get_segmentation_postprocessor,
 )
 from src.async_processing.celery_app import app
-from src.async_processing.exceptions import TaskExecutionError
+from src.async_processing.exceptions import JobStateError, TaskExecutionError
 from src.async_processing.manager import get_task_manager
 from src.async_processing.models import JobProgress
 from src.async_processing.registry import default_registry
+from src.async_processing.tasks.retry import claim_delivery, retry_or_give_up
 
 TRANSIENT_EXCEPTIONS = (ModelLoadError, ConnectionError, TimeoutError)
 
@@ -33,7 +34,10 @@ def _build_ai_service() -> AIInferenceService:
 
 @app.task(bind=True, max_retries=3, retry_backoff=True, retry_jitter=True)
 def run_ai_inference_task(
-    self: Task, job_id_str: str, request_data: dict[str, Any]
+    self: Task,
+    job_id_str: str,
+    request_data: dict[str, Any],
+    attempt: int | None = None,
 ) -> None:
     """
     Celery task that orchestrates the execution of the AI inference pipeline.
@@ -42,8 +46,12 @@ def run_ai_inference_task(
     job_id = uuid.UUID(job_id_str)
     manager = get_task_manager()
 
+    # Outside the try below: a refused claim or an unreachable store must not
+    # reach its handlers, which would mark a job this delivery does not own.
+    if not claim_delivery(self, manager, job_id, attempt):
+        return
+
     try:
-        manager.acknowledge_receipt(job_id)
         manager.start_job(job_id)
 
         # 10% Initializing inference
@@ -82,9 +90,12 @@ def run_ai_inference_task(
         # 100% Completed
         manager.mark_success(job_id, result_reference=result_reference)
 
+    except JobStateError:
+        # The record moved under this delivery, e.g. the job was cancelled
+        # while running. Another actor owns it now, so leave it untouched.
+        raise
     except TRANSIENT_EXCEPTIONS as e:
-        manager.mark_retry(job_id)
-        raise self.retry(exc=e) from e
+        retry_or_give_up(self, manager, job_id, e)
     except AIException as e:
         # Domain errors (validation, preprocessing, etc.) are non-transient
         manager.mark_failure(job_id, error_message=str(e))

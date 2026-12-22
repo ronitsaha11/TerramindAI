@@ -210,6 +210,21 @@ async def test_retry_job_invalid(
 
 
 @pytest.mark.asyncio
+async def test_retry_of_a_cancelled_job_is_a_409_conflict(
+    async_client: httpx.AsyncClient, mock_job_service: MagicMock
+) -> None:
+    job_id = uuid.uuid4()
+    mock_job_service.retry_job.side_effect = JobRetryError(
+        f"Job {job_id} was cancelled and cannot be retried. Submit a new job instead."
+    )
+
+    response = await async_client.post(f"/api/v1/jobs/{job_id}/retry")
+
+    assert response.status_code == 409
+    assert "cancelled and cannot be retried" in response.json()["error"]["message"]
+
+
+@pytest.mark.asyncio
 async def test_list_jobs(
     async_client: httpx.AsyncClient, mock_job_service: MagicMock
 ) -> None:
