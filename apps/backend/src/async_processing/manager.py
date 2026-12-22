@@ -10,6 +10,14 @@ from src.async_processing.exceptions import JobNotFoundError, JobStateError
 from src.async_processing.interfaces import JobStoreProtocol
 from src.async_processing.models import JobProgress, JobRecord
 from src.async_processing.redis_store import RedisJobStore
+from src.async_processing.retry_intent import (
+    ATTEMPT_KEY,
+    RetryIntent,
+    attempt_of,
+    intent_of,
+    with_intent,
+)
+from src.core.config import settings
 
 # Valid transitions from a specific JobStatus to a list of allowed next states.
 # Any transition not explicitly defined here raises a JobStateError.
@@ -61,6 +69,7 @@ class ClaimOutcome(StrEnum):
     NOT_FOUND = "not_found"  # No such job.
     DUPLICATE = "duplicate"  # Another delivery already owns it.
     NOT_CLAIMABLE = "not_claimable"  # Finished, failed or cancelled.
+    STALE = "stale"  # Waiting for a worker, but for a different attempt.
 
 
 @dataclass(frozen=True)
@@ -75,6 +84,10 @@ class Claim:
 
 def _now() -> datetime.datetime:
     return datetime.datetime.now(datetime.UTC)
+
+
+class _NoChange(Exception):
+    """Raised inside a change function to leave the record as it is."""
 
 
 class TaskManager:
@@ -139,14 +152,20 @@ class TaskManager:
         """Retrieve all job records."""
         return self._store.list_jobs()
 
-    def claim_job(self, job_id: uuid.UUID) -> Claim:
+    def claim_job(self, job_id: uuid.UUID, attempt: int | None = None) -> Claim:
         """Claim a PENDING or RETRY job for one delivery, atomically.
 
         Two deliveries of the same task can reach two workers at once (a
-        broker redelivery, a publish retried by kombu or redis-py). Both may
-        read PENDING, but only one compare-and-set from that version can land;
-        the other re-reads RECEIVED and gets DUPLICATE. The loser must not run
-        the pipeline.
+        broker redelivery, a publish retried by kombu or redis-py, or a retry
+        re-published by the reconciler). Both may read PENDING, but only one
+        compare-and-set from that version can land; the other re-reads
+        RECEIVED and gets DUPLICATE. The loser must not run the pipeline.
+
+        ``attempt`` is the attempt the message was published for. It must be
+        the job's current one: a message from an earlier attempt (an original
+        delivery restored after its retry was scheduled, or an old retry) is
+        STALE. None skips that check, for messages published before attempts
+        were numbered. Claiming consumes the retry intent.
 
         A store that cannot be reached raises JobStoreUnavailableError: that
         is never a claim.
@@ -160,9 +179,15 @@ class TaskManager:
                 return Claim(ClaimOutcome.DUPLICATE, job)
             if job.status not in _CLAIMABLE:
                 return Claim(ClaimOutcome.NOT_CLAIMABLE, job)
+            if attempt is not None and attempt != attempt_of(job):
+                return Claim(ClaimOutcome.STALE, job)
 
             claimed = job.model_copy(
-                update={"status": JobStatus.RECEIVED, "updated_at": _now()}
+                update={
+                    "status": JobStatus.RECEIVED,
+                    "metadata": with_intent(job, None),
+                    "updated_at": _now(),
+                }
             )
             try:
                 if self._store.replace_job(claimed, version):
@@ -257,19 +282,127 @@ class TaskManager:
 
         return self._update(job_id, change)
 
-    def mark_retry(self, job_id: uuid.UUID) -> JobRecord:
-        """Mark the job for RETRY."""
+    def mark_retry(
+        self,
+        job_id: uuid.UUID,
+        *,
+        retries: int = 1,
+        due_at: datetime.datetime | None = None,
+        grace: float | None = None,
+    ) -> JobRecord:
+        """Move a running job to RETRY and record the retry it is owed.
+
+        The next attempt number and the intent are written in the same
+        compare-and-set as the status, before the worker publishes anything
+        or acknowledges its delivery. Whatever happens to that publish, the
+        record says a retry of this attempt is owed, and when.
+
+        ``retries`` is the Celery retry count the retry is sent with, which
+        drives the retry budget. ``grace`` is how long after ``due_at`` the
+        retry may take to be claimed before the reconciler re-publishes it.
+        """
+        wait = settings.RETRY_PUBLISH_GRACE_SECONDS if grace is None else grace
 
         def change(job: JobRecord) -> JobRecord:
             self._transition(job.status, JobStatus.RETRY)
+            return self._owed_retry(job, retries, due_at, wait)
+
+        return self._update(job_id, change)
+
+    @staticmethod
+    def _owed_retry(
+        job: JobRecord,
+        retries: int,
+        due_at: datetime.datetime | None,
+        grace: float,
+    ) -> JobRecord:
+        stamp = _now()
+        due = due_at or stamp
+        attempt = attempt_of(job) + 1
+        intent = RetryIntent(
+            attempt=attempt,
+            retries=retries,
+            due_at=due,
+            next_check_at=due + datetime.timedelta(seconds=grace),
+            created_at=stamp,
+            updated_at=stamp,
+        )
+        metadata = with_intent(job, intent)
+        metadata[ATTEMPT_KEY] = attempt
+        return job.model_copy(
+            update={
+                "status": JobStatus.RETRY,
+                "metadata": metadata,
+                "updated_at": stamp,
+            }
+        )
+
+    def amend_retry(
+        self,
+        job_id: uuid.UUID,
+        attempt: int,
+        amend: Callable[[RetryIntent], RetryIntent | None],
+    ) -> JobRecord | None:
+        """Update the retry intent, only while ``attempt`` is still owed.
+
+        ``amend`` gets the current intent and returns the new one, or None to
+        leave it. Nothing is written, and None is returned, once the job has
+        left RETRY (claimed, finished, cancelled) or moved to another attempt,
+        so a late publisher can never touch a newer state.
+        """
+
+        def change(job: JobRecord) -> JobRecord:
+            intent = intent_of(job)
+            if (
+                job.status is not JobStatus.RETRY
+                or intent is None
+                or intent.attempt != attempt
+            ):
+                raise _NoChange
+            amended = amend(intent)
+            if amended is None:
+                raise _NoChange
+            amended = amended.model_copy(update={"updated_at": _now()})
+            return job.model_copy(update={"metadata": with_intent(job, amended)})
+
+        try:
+            return self._update(job_id, change)
+        except _NoChange:
+            return None
+
+    def abandon_retry(
+        self, job_id: uuid.UUID, attempt: int, error_message: str
+    ) -> JobRecord | None:
+        """Fail a job whose owed retry can never be delivered.
+
+        Only while ``attempt`` is still the owed retry; otherwise None.
+        """
+
+        def change(job: JobRecord) -> JobRecord:
+            intent = intent_of(job)
+            if (
+                job.status is not JobStatus.RETRY
+                or intent is None
+                or intent.attempt != attempt
+            ):
+                raise _NoChange
             return job.model_copy(
                 update={
-                    "status": JobStatus.RETRY,
+                    "status": JobStatus.FAILURE,
+                    "metadata": with_intent(job, None),
+                    "error_message": error_message,
                     "updated_at": _now(),
                 }
             )
 
-        return self._update(job_id, change)
+        try:
+            return self._update(job_id, change)
+        except _NoChange:
+            return None
+
+    def due_retry_jobs(self, until: datetime.datetime, limit: int) -> list[uuid.UUID]:
+        """Jobs owed a retry whose next check is due by ``until``."""
+        return self._store.due_retry_jobs(until, limit)
 
     def cancel_job(self, job_id: uuid.UUID) -> JobRecord:
         """Mark the job as CANCELLED."""
@@ -279,6 +412,8 @@ class TaskManager:
             return job.model_copy(
                 update={
                     "status": JobStatus.CANCELLED,
+                    # A pending retry is dropped with it: cancelled is final.
+                    "metadata": with_intent(job, None),
                     "updated_at": _now(),
                 }
             )
@@ -293,8 +428,10 @@ class TaskManager:
     def requeue_for_retry(self, job_id: uuid.UUID) -> JobRecord:
         """Move a FAILURE job to RETRY for a manual re-run.
 
-        CANCELLED is final: its task id was revoked, so a re-dispatch under
-        the same id would be discarded by the workers.
+        It gets a new attempt and a fresh retry budget (Celery retries 0),
+        and is due at once; the reconciler re-publishes it if the dispatch
+        that follows is lost. CANCELLED is final: its task id was revoked, so
+        a re-dispatch under the same id would be discarded by the workers.
         """
 
         def change(job: JobRecord) -> JobRecord:
@@ -303,13 +440,8 @@ class TaskManager:
                     f"Only FAILURE jobs can be requeued; job {job_id} "
                     f"is {job.status.value}."
                 )
-            return job.model_copy(
-                update={
-                    "status": JobStatus.RETRY,
-                    "error_message": None,
-                    "updated_at": _now(),
-                }
-            )
+            owed = self._owed_retry(job, 0, None, settings.RETRY_PUBLISH_GRACE_SECONDS)
+            return owed.model_copy(update={"error_message": None})
 
         return self._update(job_id, change)
 
@@ -325,6 +457,7 @@ class TaskManager:
             return job.model_copy(
                 update={
                     "status": JobStatus.FAILURE,
+                    "metadata": with_intent(job, None),
                     "error_message": error_message,
                     "updated_at": _now(),
                 }

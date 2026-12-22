@@ -154,15 +154,22 @@ class Worker:
             self.executions += 1
             return outcome()
 
-        def celery_retry(exc: BaseException | None = None, **_kwargs: Any) -> Any:
+        def celery_retry(
+            exc: BaseException | None = None,
+            kwargs: dict[str, Any] | None = None,
+            **_options: Any,
+        ) -> Any:
             # Mirrors Task.retry: past max_retries it re-raises the original
             # error instead of Retry; otherwise the broker accepts the retry
-            # and redelivers this message with retries + 1.
+            # and redelivers this message with retries + 1 and the kwargs
+            # given (the task passes the attempt the retry runs as).
             retries = task.request.retries + 1
             if task.max_retries is not None and retries > task.max_retries:
                 assert exc is not None
                 raise exc
             message["retries"] = retries
+            if kwargs is not None:
+                message["kwargs"] = kwargs
             self.celery_retries += 1
             raise Retry("retry scheduled")
 

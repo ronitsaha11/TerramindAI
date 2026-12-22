@@ -38,6 +38,7 @@ from src.async_processing.models import JobProgress
 from src.async_processing.redis_store import RedisJobStore
 from src.async_processing.service import JobService
 from src.async_processing.tasks import ai_tasks
+from tests.unit.async_processing.redis_cas import compare_and_set, range_by_score
 
 REDIS_URL_ENV = "TERRAMIND_TEST_REDIS_URL"
 
@@ -47,6 +48,7 @@ class AtomicFakeRedis:
 
     def __init__(self) -> None:
         self.data: dict[str, str] = {}
+        self.zsets: dict[str, dict[str, float]] = {}
         self.lock = threading.Lock()
         self.down = False
 
@@ -72,15 +74,21 @@ class AtomicFakeRedis:
         with self.lock:
             return [k for k in self.data if k.startswith(pattern.rstrip("*"))]
 
-    def eval(self, script: str, numkeys: int, key: str, expected: str, new: str) -> int:
+    def eval(self, script: str, numkeys: int, *args: Any) -> int:
         self._check()
         with self.lock:
-            if key not in self.data:
-                return -1
-            if self.data[key] != expected:
-                return 0
-            self.data[key] = new
-            return 1
+            return compare_and_set(self.data, self.zsets, numkeys, args)
+
+    def zrangebyscore(
+        self, key: str, low: str, high: float, start: int, num: int
+    ) -> list[str]:
+        self._check()
+        with self.lock:
+            return range_by_score(self.zsets, key, high, num)
+
+    def zrem(self, key: str, member: str) -> None:
+        with self.lock:
+            self.zsets.get(key, {}).pop(member, None)
 
 
 @pytest.fixture
@@ -420,7 +428,11 @@ def test_real_redis_compare_and_set_semantics(real_redis: redis.Redis) -> None:
 
 
 @pytest.fixture
-def celery_worker_app() -> Iterator[Celery]:
+def celery_worker_app(monkeypatch: pytest.MonkeyPatch) -> Iterator[Celery]:
+    # Celery reads these environment variables in preference to app.conf, so
+    # where they are set (a container) the overrides below would be ignored.
+    monkeypatch.delenv("CELERY_BROKER_URL", raising=False)
+    monkeypatch.delenv("CELERY_RESULT_BACKEND", raising=False)
     app = ai_tasks.app
     keys = ("broker_url", "result_backend", "broker_connection_retry_on_startup")
     saved = {key: app.conf[key] for key in keys}

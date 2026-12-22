@@ -77,7 +77,11 @@ def test_submit_dispatches_with_job_id_as_task_id(manager: TaskManager) -> None:
 
     assert task.calls == [
         {
-            "kwargs": {"job_id_str": str(job_id), "request_data": {"x": 1}},
+            "kwargs": {
+                "job_id_str": str(job_id),
+                "request_data": {"x": 1},
+                "attempt": 0,
+            },
             "task_id": str(job_id),
         }
     ]

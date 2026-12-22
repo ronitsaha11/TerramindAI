@@ -42,7 +42,10 @@ def _build_geospatial_service() -> GeospatialService:
 
 @app.task(bind=True, max_retries=3, retry_backoff=True, retry_jitter=True)
 def run_geospatial_vectorization_task(
-    self: Task, job_id_str: str, request_data: dict[str, Any]
+    self: Task,
+    job_id_str: str,
+    request_data: dict[str, Any],
+    attempt: int | None = None,
 ) -> None:
     """
     Celery task that orchestrates the execution of the Geospatial processing pipeline.
@@ -53,7 +56,7 @@ def run_geospatial_vectorization_task(
 
     # Outside the try below: a refused claim or an unreachable store must not
     # reach its handlers, which would mark a job this delivery does not own.
-    if not claim_delivery(self, manager, job_id):
+    if not claim_delivery(self, manager, job_id, attempt):
         return
 
     try:
